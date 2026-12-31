@@ -174,22 +174,22 @@ pub fn add_tray_icon(owner: HWND) {
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     data.uCallbackMessage = WM_TRAY;
     copy_text(&mut data.szTip, "Sekilas");
-    data.hIcon = app_icon(SM_CXSMICON);
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_ADD, &data);
-        // Shell menyimpan salinannya sendiri.
-        let _ = DestroyIcon(data.hIcon);
-    }
+    static ICON: OnceLock<usize> = OnceLock::new();
+    data.hIcon = app_icon(&ICON, SM_CXSMICON);
+    let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
 }
 
-/// Ikon nomor 1 yang ditanam oleh build.rs. Pemanggil yang membuangnya.
-fn app_icon(metric: SYSTEM_METRICS_INDEX) -> HICON {
-    unsafe {
+/// Ikon nomor 1 yang ditanam oleh build.rs. Dimuat sekali dan tidak pernah dibuang: Windows masih
+/// membacanya setelah `Shell_NotifyIconW` selesai, dan notifikasinya batal tampil kalau ikonnya
+/// sudah tidak ada.
+fn app_icon(kept: &OnceLock<usize>, metric: SYSTEM_METRICS_INDEX) -> HICON {
+    let icon = kept.get_or_init(|| unsafe {
         let module = GetModuleHandleW(None).unwrap_or_default();
         let size = GetSystemMetrics(metric);
         let icon = LoadImageW(module, PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR);
-        HICON(icon.unwrap_or_default().0)
-    }
+        icon.unwrap_or_default().0 as usize
+    });
+    HICON(*icon as _)
 }
 
 pub fn remove_tray_icon(owner: HWND) {
@@ -199,15 +199,13 @@ pub fn remove_tray_icon(owner: HWND) {
 pub fn notify(owner: HWND, title: &str, body: &str, silent: bool) {
     let mut data = tray_data(owner);
     data.uFlags = NIF_INFO;
-    data.hBalloonIcon = app_icon(SM_CXICON);
+    static ICON: OnceLock<usize> = OnceLock::new();
+    data.hBalloonIcon = app_icon(&ICON, SM_CXICON);
     data.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
     if silent {
         data.dwInfoFlags |= NIIF_NOSOUND;
     }
     copy_text(&mut data.szInfoTitle, title);
     copy_text(&mut data.szInfo, body);
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
-        let _ = DestroyIcon(data.hBalloonIcon);
-    }
+    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
 }

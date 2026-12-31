@@ -2,6 +2,10 @@
 
 Versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## 2.2.2
+
+- Memperbaiki notifikasi yang tidak muncul di 2.2.1, termasuk saat Pomodoro berganti fase
+
 ## 2.2.1
 
 - Tawaran pembaruan tetap terbuka sampai dijawab, tidak lagi tertutup sendiri
