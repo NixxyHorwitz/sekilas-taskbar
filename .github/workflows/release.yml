@@ -15,7 +15,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Siapkan Rust
         run: |
           rustup set default-host x86_64-pc-windows-gnu
