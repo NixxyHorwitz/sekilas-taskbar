@@ -1,0 +1,39 @@
+name: Rilis
+
+# Dijalankan dengan mendorong tag, misalnya v2.2.0. Isi rilisnya diambil dari CHANGELOG.md.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Siapkan Rust
+        run: |
+          rustup set default-host x86_64-pc-windows-gnu
+          rustup toolchain install
+      - name: Cocokkan versi dan ambil catatan rilis
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -qx "version = \"$version\"" Cargo.toml || { echo "Versi di Cargo.toml bukan $version"; exit 1; }
+          awk -v head="## $version" '$0 == head { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          grep -q '^- ' notes.md || { echo "CHANGELOG.md belum memuat $version"; exit 1; }
+      - name: Tes
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Terbitkan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp target/release/sekilas.exe .
+          sha256sum sekilas.exe > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" sekilas.exe SHA256SUMS.txt --title "Sekilas ${GITHUB_REF_NAME#v}" --notes-file notes.md --verify-tag

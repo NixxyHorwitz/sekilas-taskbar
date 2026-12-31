@@ -1,0 +1,108 @@
+<p align="center"><img src="docs/sampul.png" alt="Sekilas: widget ringan langsung di taskbar Windows 11"></p>
+
+<p align="center">
+  <a href="https://github.com/NixxyHorwitz/sekilas-taskbar/releases/latest"><img src="https://img.shields.io/github/v/release/NixxyHorwitz/sekilas-taskbar?label=versi&color=1A6DFF" alt="Versi terbaru"></a>
+  <a href="https://github.com/NixxyHorwitz/sekilas-taskbar/actions/workflows/ci.yml"><img src="https://github.com/NixxyHorwitz/sekilas-taskbar/actions/workflows/ci.yml/badge.svg" alt="Status tes"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/lisensi-MIT-1A6DFF" alt="Lisensi MIT"></a>
+</p>
+
+Sekilas menaruh cuaca, lagu, Pomodoro, to-do, dan pemantau laptop langsung di taskbar asli Windows 11. Semuanya bisa digeser, diubah ukurannya, dan diatur dari satu aplikasi. Ditulis dengan Rust dalam satu file exe, tanpa hak admin.
+
+> **English:** Sekilas ("at a glance") puts lightweight, fully adjustable widgets right inside the Windows 11 taskbar. The interface is in Indonesian.
+
+## Unduh
+
+1. Ambil `sekilas.exe` dari [rilis terbaru](https://github.com/NixxyHorwitz/sekilas-taskbar/releases/latest).
+2. Buka filenya, masuk ke **Umum**, lalu klik **Pasang ke Windows**.
+
+Setelah itu Sekilas ada di Start, pencarian Windows, dan Win+R (`sekilas`). Butuh Windows 11 64-bit.
+
+File exe-nya belum ditandatangani, jadi Windows SmartScreen mungkin bertanya saat pertama dibuka. SHA-256 tiap rilis ada di `SHA256SUMS.txt`.
+
+## Yang bisa dilakukan
+
+<p align="center"><img src="docs/popup.png" alt="Menu klik kanan, cuaca, lagu, to-do, dan laci"></p>
+
+| Modul | Klik kiri di taskbar |
+| --- | --- |
+| Laci | Membuka modul-modul yang disimpan di dalamnya |
+| Cuaca | Prakiraan per jam dan enam hari |
+| Lagu | Detail, progres, dan kontrol lengkap |
+| To-do dan catatan | Daftar yang bisa langsung diisi |
+| Pomodoro | Mulai atau jeda, dengan enam gaya dan bunyi saat berganti fase |
+| CPU, RAM, GPU, suhu GPU, penyimpanan, baterai | Task Manager atau setelan Windows terkait |
+| Kipas | Kipas kecil yang berputar mengikuti RPM asli |
+| Internet, jam dunia, hitung mundur | Diatur lewat klik kanan |
+
+- **Menyesuaikan ruang.** Tiap modul punya tampilan Lengkap, Ringkas, dan Mini. Pilihan Otomatis meringkas sendiri saat taskbar penuh.
+- **Geser dan ubah ukuran.** Seret modul ke mana saja di taskbar. Ctrl+gulir mengubah ukurannya dari 70 sampai 125 persen.
+- **Laci.** Seret modul ke atas tombol laci untuk menggabungkannya. Isinya tetap bisa dipakai dari dalam laci.
+- **Menu klik kanan yang jelas.** Semua pilihan satu modul terlihat sekaligus, dan perubahannya langsung tampil.
+- **Pembaruan.** Sekilas memberi tahu saat ada versi baru. Tidak ada yang dipasang tanpa persetujuan.
+
+## Aplikasi pengaturan
+
+| Beranda | Halaman modul |
+| --- | --- |
+| ![Beranda dengan peta taskbar](docs/beranda.png) | ![Halaman Pomodoro dengan enam gaya](docs/pomodoro.png) |
+
+## Privasi
+
+Sekilas tidak punya akun, iklan, atau pelacakan. Setelan, tugas, dan catatan hanya disimpan di komputer. Yang dihubungi lewat internet hanya:
+
+- **Open-Meteo**, dengan nama kota yang dicari dan koordinat kota pilihan, kalau modul cuaca menyala.
+- **GitHub**, dua kali sehari untuk memeriksa versi baru. Bisa dimatikan di **Umum > Pembaruan**.
+
+File pembaruan harus cocok dengan SHA-256 yang dicatat GitHub sebelum dijalankan.
+
+## Batasan
+
+- RPM kipas dibaca dari driver ASUS (`\\.\ATKACPI`) dengan perintah baca saja, jadi kecepatan kipas tidak pernah diubah. Di laptop merek lain modul ini kosong.
+- Widget menempel ke taskbar milik Windows Explorer, jadi pembaruan besar Windows bisa saja mengubah perilakunya.
+
+## File dan perintah
+
+Data ada di sebelah exe, yaitu `%LOCALAPPDATA%\Programs\Sekilas`: `config.toml` untuk setelan, `todo.json` untuk tugas dan catatan, dan `riwayat.json` untuk menit fokus per hari.
+
+| Perintah | Yang berjalan |
+| --- | --- |
+| `sekilas` | Aplikasi pengaturan; menyalakan widget kalau belum berjalan |
+| `sekilas --page fan` | Aplikasi pengaturan di halaman satu modul |
+| `sekilas --widget` | Hanya widget taskbar |
+| `sekilas --install` | Memasang atau memperbarui |
+| `sekilas --uninstall` | Mencopot |
+
+## Build sendiri
+
+Pasang [rustup](https://rustup.rs), lalu:
+
+```powershell
+rustup set default-host x86_64-pc-windows-gnu
+cargo test
+cargo build --release
+```
+
+Hasilnya di `target/release/sekilas.exe`. Visual Studio tidak diperlukan. Beberapa versi pustaka sengaja dikunci di `Cargo.toml`, karena versi terbarunya butuh alat yang tidak ada di toolchain itu.
+
+<details>
+<summary>Susunan kode dan cara menambah modul</summary>
+
+| Bagian | Isi |
+| --- | --- |
+| `src/widget.rs` | Jendela widget di taskbar, geser, dan pop-up |
+| `src/layout.rs`, `src/lineup.rs` | Pembagian ruang dan pemilihan tingkat tampilan |
+| `src/render.rs`, `src/canvas.rs` | Gambar dengan GDI |
+| `src/modules/` | Data dan perilaku tiap modul |
+| `src/popup/` | Pop-up dan menu klik kanan |
+| `src/settings/` | Aplikasi pengaturan dengan egui |
+| `src/update.rs`, `src/install.rs` | Pembaruan dan pemasangan |
+
+Menambah modul: buat `src/modules/nama.rs` yang mengimplementasikan trait `Module`, daftarkan di `IDS` dan `all()` dalam `src/modules/mod.rs`, isi ikonnya di `glyph()`, lalu penjelasannya di `about()` dalam `src/settings/mod.rs`. `view()` harus mengisi ketiga tingkat `Detail`, makin ringkas makin sempit. Pekerjaan lambat harus di thread sendiri, karena thread UI widget tersambung ke taskbar.
+
+Merilis: naikkan versi di `Cargo.toml`, tulis perubahannya di `CHANGELOG.md`, lalu dorong tag `vX.Y.Z`. GitHub Actions mengetes, membangun, dan menerbitkannya.
+
+</details>
+
+## Lisensi
+
+[MIT](LICENSE). Data cuaca dari [Open-Meteo](https://open-meteo.com).

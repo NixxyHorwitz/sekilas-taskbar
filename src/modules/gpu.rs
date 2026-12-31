@@ -1,0 +1,216 @@
+//! Beban dan suhu GPU langsung dari kernel grafis Windows (D3DKMT).
+//!
+//! Performance counter "GPU Engine" memberi angka yang sama, tapi harus menelusuri ribuan
+//! entri per proses. Di sini cukup satu panggilan per engine, dan karena tiap panggilan
+//! pun memakan sekitar setengah milidetik, engine yang menganggur hanya dicek bergiliran.
+//! Suhunya berlaku untuk semua merek, tanpa memuat driver NVIDIA ke dalam proses ini.
+
+use std::ffi::c_void;
+use std::time::Instant;
+use windows::Win32::Foundation::LUID;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
+use windows::core::{s, w};
+
+const STATISTICS_ADAPTER: i32 = 0;
+const STATISTICS_NODE: i32 = 5;
+const INFO_ADAPTER_PERF_DATA: i32 = 62;
+
+/// Engine dianggap menganggur setelah sekian pembacaan berturut-turut tanpa kerja.
+const IDLE_AFTER: u32 = 10;
+/// Engine menganggur dicek sekali tiap sekian pembacaan.
+const IDLE_TURNS: usize = 5;
+
+/// `D3DKMT_QUERYSTATISTICS` dari d3dkmthk.h.
+#[repr(C)]
+struct QueryStatistics {
+    kind: i32,
+    luid: LUID,
+    process: *mut c_void,
+    result: [u64; 97],
+    node: u32,
+}
+const _: () = assert!(size_of::<QueryStatistics>() == 0x328);
+
+/// `D3DKMT_OPENADAPTERFROMLUID`.
+#[repr(C)]
+struct OpenAdapter {
+    luid: LUID,
+    handle: u32,
+}
+
+/// `D3DKMT_QUERYADAPTERINFO`.
+#[repr(C)]
+struct QueryAdapterInfo {
+    handle: u32,
+    kind: i32,
+    data: *mut c_void,
+    size: u32,
+}
+
+/// `D3DKMT_ADAPTER_PERFDATA`.
+#[repr(C)]
+#[derive(Default)]
+struct PerfData {
+    physical_adapter: u32,
+    frequencies: [u64; 5],
+    fan_rpm: u32,
+    power: u32,
+    /// Persepuluh derajat Celsius.
+    temperature: u32,
+    power_state_override: u8,
+}
+
+type Call<T> = unsafe extern "system" fn(*mut T) -> i32;
+
+pub struct Gpus {
+    statistics: Call<QueryStatistics>,
+    adapter_info: Call<QueryAdapterInfo>,
+    adapters: Vec<Adapter>,
+    turn: usize,
+}
+
+struct Adapter {
+    name: String,
+    luid: LUID,
+    handle: u32,
+    engines: Vec<Engine>,
+}
+
+#[derive(Clone)]
+struct Engine {
+    /// Total waktu kerja pada pembacaan terakhir, dalam 100 ns.
+    busy: u64,
+    read_at: Instant,
+    idle: u32,
+}
+
+impl Engine {
+    fn due(&self, index: usize, turn: usize) -> bool {
+        // Engine pertama selalu dibaca: itu engine 3D, yang paling sering tiba-tiba sibuk.
+        index == 0 || self.idle < IDLE_AFTER || index % IDLE_TURNS == turn % IDLE_TURNS
+    }
+
+    /// Bagian waktu yang dipakai bekerja sejak pembacaan sebelumnya.
+    fn update(&mut self, busy: u64, now: Instant) -> f64 {
+        let worked = busy.saturating_sub(self.busy);
+        let elapsed = now.duration_since(self.read_at).as_nanos() as f64 / 100.0;
+        self.idle = if worked > 0 { 0 } else { self.idle.saturating_add(1) };
+        (self.busy, self.read_at) = (busy, now);
+        if elapsed > 0.0 { worked as f64 / elapsed } else { 0.0 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reading {
+    pub name: String,
+    pub load: f32,
+    pub celsius: Option<f32>,
+}
+
+impl Gpus {
+    pub fn open() -> Option<Self> {
+        unsafe {
+            let gdi = LoadLibraryExW(w!("gdi32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let statistics: Call<QueryStatistics> =
+                std::mem::transmute(GetProcAddress(gdi, s!("D3DKMTQueryStatistics"))?);
+            let adapter_info: Call<QueryAdapterInfo> =
+                std::mem::transmute(GetProcAddress(gdi, s!("D3DKMTQueryAdapterInfo"))?);
+            let open: Call<OpenAdapter> =
+                std::mem::transmute(GetProcAddress(gdi, s!("D3DKMTOpenAdapterFromLuid"))?);
+
+            let mut adapters: Vec<Adapter> = Vec::new();
+            let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+            for index in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(index) else { break };
+                let Ok(desc) = adapter.GetDesc1() else { continue };
+                let name = String::from_utf16_lossy(&desc.Description);
+                let name = name.trim_end_matches('\0').trim().to_string();
+                // Adapter layar virtual muncul sebagai kembaran GPU aslinya.
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || adapters.iter().any(|a| a.name == name) {
+                    continue;
+                }
+                let luid = desc.AdapterLuid;
+                let Some(result) = query(statistics, luid, STATISTICS_ADAPTER, 0) else { continue };
+                // Isinya NbSegments lalu NodeCount, masing-masing 32 bit.
+                let nodes = (result[0] >> 32) as usize;
+                let mut request = OpenAdapter { luid, handle: 0 };
+                let handle = if open(&mut request) == 0 { request.handle } else { 0 };
+                let engine = Engine { busy: 0, read_at: Instant::now(), idle: 0 };
+                adapters.push(Adapter { name, luid, handle, engines: vec![engine; nodes.min(64)] });
+            }
+            let mut gpus = Self { statistics, adapter_info, adapters, turn: 0 };
+            // Pembacaan pertama hanya jadi pembanding.
+            gpus.read(false);
+            Some(gpus)
+        }
+    }
+
+    /// Persentase engine tersibuk per GPU sejak pembacaan sebelumnya, seperti Task Manager.
+    pub fn read(&mut self, with_temperature: bool) -> Vec<Reading> {
+        self.turn = self.turn.wrapping_add(1);
+        let turn = self.turn;
+        let (statistics, adapter_info) = (self.statistics, self.adapter_info);
+        self.adapters
+            .iter_mut()
+            .map(|adapter| {
+                let mut load = 0.0f64;
+                for (node, engine) in adapter.engines.iter_mut().enumerate() {
+                    if !engine.due(node, turn) {
+                        continue;
+                    }
+                    if let Some(result) = query(statistics, adapter.luid, STATISTICS_NODE, node as u32) {
+                        load = load.max(engine.update(result[0], Instant::now()));
+                    }
+                }
+                Reading {
+                    name: adapter.name.clone(),
+                    load: (load * 100.0).min(100.0) as f32,
+                    celsius: if with_temperature { temperature(adapter_info, adapter.handle) } else { None },
+                }
+            })
+            .collect()
+    }
+}
+
+fn query(call: Call<QueryStatistics>, luid: LUID, kind: i32, node: u32) -> Option<[u64; 97]> {
+    let mut request = QueryStatistics { kind, luid, process: std::ptr::null_mut(), result: [0; 97], node };
+    (unsafe { call(&mut request) } == 0).then_some(request.result)
+}
+
+fn temperature(call: Call<QueryAdapterInfo>, handle: u32) -> Option<f32> {
+    let mut data = PerfData::default();
+    let mut request = QueryAdapterInfo {
+        handle,
+        kind: INFO_ADAPTER_PERF_DATA,
+        data: (&raw mut data).cast(),
+        size: size_of::<PerfData>() as u32,
+    };
+    // Nol berarti GPU itu tidak melaporkan suhu.
+    (handle != 0 && unsafe { call(&mut request) } == 0 && data.temperature > 0)
+        .then_some(data.temperature as f32 / 10.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn idle_engines_take_turns_and_wake_up_on_work() {
+        let start = Instant::now();
+        let mut engine = Engine { busy: 0, read_at: start, idle: 0 };
+        for second in 1..=IDLE_AFTER {
+            assert!(engine.due(3, 0));
+            assert_eq!(engine.update(0, start + Duration::from_secs(second.into())), 0.0);
+        }
+        assert!(!engine.due(3, 4));
+        assert!(engine.due(3, 8));
+        // Setengah detik kerja dalam satu detik, dengan satuan 100 ns.
+        let now = engine.read_at + Duration::from_secs(1);
+        assert_eq!(engine.update(5_000_000, now), 0.5);
+        assert!(engine.due(3, 4));
+    }
+}

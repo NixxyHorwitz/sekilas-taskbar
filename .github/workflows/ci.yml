@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Siapkan Rust
+        run: |
+          rustup set default-host x86_64-pc-windows-gnu
+          rustup toolchain install
+      - name: Tes
+        run: cargo test --locked

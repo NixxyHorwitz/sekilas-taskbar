@@ -1,0 +1,8 @@
+/target
+/dist
+# Data pengguna saat dijalankan dari folder proyek
+config.toml
+config.toml.bak
+todo.json
+riwayat.json
+*.tmp

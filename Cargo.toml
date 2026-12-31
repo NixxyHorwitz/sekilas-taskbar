@@ -1,0 +1,79 @@
+[package]
+name = "sekilas"
+version = "2.2.0"
+edition = "2024"
+description = "Widget modular untuk taskbar Windows 11"
+license = "MIT"
+repository = "https://github.com/NixxyHorwitz/sekilas-taskbar"
+readme = "README.md"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+
+# Jendela pengaturan. Versi egui ini dan pustaka di bawahnya dikunci karena versi yang lebih
+# baru membutuhkan dlltool, yang tidak ada di toolchain windows-gnu bawaan rustup.
+eframe = { version = "=0.32.3", default-features = false, features = ["glow"] }
+arboard = { version = "=3.6.1", default-features = false }
+libloading = "=0.8.8"
+parking_lot = "=0.12.3"
+parking_lot_core = "=0.9.10"
+webbrowser = "=1.0.5"
+
+[dependencies.windows]
+# Sengaja 0.58: versi ini membawa import library sendiri, jadi bisa dibuild dengan
+# toolchain windows-gnu tanpa Visual Studio maupun dlltool.
+version = "0.58"
+features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_WinRT",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Tanpa info debug, supaya `cargo test` cepat ditautkan.
+[profile.dev]
+debug = false
+
+[lints.cargo]
+# Beberapa pustaka hanya didaftarkan untuk mengunci versinya.
+unused_dependencies = "allow"

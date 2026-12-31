@@ -1,0 +1,606 @@
+//! Konfigurasi pengguna, disimpan sebagai `config.toml` di sebelah file exe.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Sakelar utama. `false` berarti tidak ada yang ditampilkan di taskbar.
+    pub enabled: bool,
+    /// Jeda pembacaan statistik, dalam milidetik.
+    pub refresh_ms: u32,
+    /// Modul yang tampil. Urutannya dipakai untuk modul yang belum pernah digeser.
+    pub modules: Vec<String>,
+    /// "auto" (GPU tersibuk) atau nama GPU persis seperti di menu.
+    pub gpu: String,
+    pub pomodoro: PomodoroConfig,
+    pub media: MediaConfig,
+    pub weather: WeatherConfig,
+    pub todo: TodoConfig,
+    pub fan: FanConfig,
+    pub net: NetConfig,
+    pub disk: DiskConfig,
+    pub clock: ClockConfig,
+    pub countdown: CountdownConfig,
+    /// Jarak antar modul, dalam piksel pada skala 100%.
+    pub gap: i32,
+    pub drawer: DrawerConfig,
+    pub updates: UpdateConfig,
+    /// Batas peringatan per modul statistik, dalam persen atau derajat.
+    pub alerts: BTreeMap<String, u32>,
+    /// Letak modul yang sudah pernah digeser.
+    pub positions: BTreeMap<String, Position>,
+    /// Gaya indikator per modul statistik.
+    pub looks: BTreeMap<String, Look>,
+    /// Seberapa rinci dan seberapa besar tiap modul digambar.
+    pub displays: BTreeMap<String, Display>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Serinci mungkin selama ruangnya cukup, lalu meringkas sendiri.
+    Auto,
+    Full,
+    Compact,
+    Mini,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Display {
+    pub mode: Mode,
+    /// Ukuran dalam persen.
+    pub zoom: u32,
+}
+
+/// Batas ukuran modul. Di atas ini isinya tidak muat lagi di tinggi taskbar.
+pub const ZOOM: std::ops::RangeInclusive<u32> = 70..=125;
+
+impl Default for Display {
+    fn default() -> Self {
+        Self { mode: Mode::Auto, zoom: 100 }
+    }
+}
+
+impl Display {
+    pub fn scale(&self) -> f32 {
+        self.zoom as f32 / 100.0
+    }
+}
+
+/// Id modul laci.
+pub const DRAWER: &str = "drawer";
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DrawerConfig {
+    /// Modul yang disimpan di dalam laci, berurutan.
+    pub items: Vec<String>,
+    pub open_on_hover: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// Memeriksa versi baru di GitHub dua kali sehari.
+    pub check: bool,
+    /// Versi yang tidak mau ditawarkan lagi.
+    pub skipped: String,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self { check: true, skipped: String::new() }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    /// Di kiri tombol Start; `offset` dihitung dari tepi kiri taskbar.
+    Left,
+    /// Di kanan tombol aplikasi; `offset` dihitung mundur dari area tray.
+    Right,
+}
+
+/// Jarak dalam piksel pada skala 100%.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Position {
+    pub side: Side,
+    pub offset: i32,
+    /// Menempel ke modul sebelumnya (atau ke ujung taskbar), jadi ikut bergeser saat modul itu
+    /// melebar atau menghilang. `None` di setelan lama; ditebak dari jaraknya.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attached: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PomodoroConfig {
+    pub style: TimerStyle,
+    pub focus_minutes: u32,
+    pub short_break_minutes: u32,
+    pub long_break_minutes: u32,
+    /// Jumlah sesi fokus sebelum istirahat panjang.
+    pub rounds: u32,
+    /// Fase berikutnya langsung berjalan tanpa diklik.
+    pub auto_start: bool,
+    /// Warna fase fokus dan istirahat, "#RRGGBB".
+    pub focus_color: String,
+    pub break_color: String,
+    /// Bunyi saat fokus dan istirahat berganti.
+    pub sound: bool,
+    pub chime: Chime,
+    /// 0 sampai 100.
+    pub volume: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimerStyle {
+    /// Kapsul yang terisi sesuai sisa waktu.
+    Pill,
+    /// Piringan yang menyusut seperti timer dapur.
+    Dial,
+    Tomato,
+    /// Deretan balok yang habis satu per satu.
+    Blocks,
+    /// Kartu angka seperti jam stasiun.
+    Flip,
+    Plain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Chime {
+    Bell,
+    Soft,
+    Digital,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaConfig {
+    /// Lebar maksimum judul lagu, dalam piksel pada skala 100%.
+    pub max_width: i32,
+    pub cover: bool,
+    pub progress: bool,
+    /// Kartu gelap membulat di belakang lagu.
+    pub card: bool,
+    /// Detail lagu terbuka cukup dengan mengarahkan mouse ke cover.
+    pub open_on_hover: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WeatherConfig {
+    /// Nama kota. Selama kosong, tidak ada data yang diminta ke internet.
+    pub city: String,
+    /// Diisi saat kota dipilih dari hasil pencarian, supaya nama kembar tidak tertukar.
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub fahrenheit: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TodoConfig {
+    /// Daftar terbuka cukup dengan mengarahkan mouse, tanpa diklik.
+    pub open_on_hover: bool,
+    /// Tampilkan tugas berikutnya di taskbar, bukan hanya jumlahnya.
+    pub show_next: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FanSource {
+    Fastest,
+    Cpu,
+    Gpu,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FanConfig {
+    pub source: FanSource,
+    pub animate: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetConfig {
+    /// Tampilkan Mbps, bukan MB/s.
+    pub bits: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiskConfig {
+    /// Huruf drive, misalnya "C".
+    pub drive: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClockConfig {
+    /// Nama kota di daftar `modules::clock::CITIES`.
+    pub city: String,
+    pub hour12: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CountdownConfig {
+    pub title: String,
+    /// "TTTT-BB-HH".
+    pub date: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Shape {
+    Bar,
+    Ring,
+    Line,
+    Graph,
+    Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Size {
+    Small,
+    Normal,
+    Large,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    pub shape: Shape,
+    /// "auto" (berubah mengikuti beban) atau kode "#RRGGBB".
+    pub color: String,
+    /// Hanya dibaca dari setelan versi lama, lalu dipindahkan ke [`Display::zoom`].
+    #[serde(skip_serializing)]
+    size: Option<Size>,
+    pub label: bool,
+    /// Latar kartu di belakang indikator.
+    pub card: bool,
+}
+
+impl Look {
+    pub fn new(shape: Shape, color: &str, label: bool, card: bool) -> Self {
+        Self { shape, color: color.into(), size: None, label, card }
+    }
+
+    /// Warna tetap pilihan pengguna, atau `None` untuk mengikuti beban.
+    pub fn rgb(&self) -> Option<u32> {
+        parse_color(&self.color)
+    }
+}
+
+/// "#RRGGBB" ke 0xRRGGBB.
+pub fn parse_color(text: &str) -> Option<u32> {
+    let hex = text.strip_prefix('#').filter(|h| h.len() == 6)?;
+    u32::from_str_radix(hex, 16).ok()
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self::new(Shape::Bar, "auto", true, false)
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            refresh_ms: 1000,
+            modules: ["weather", "media", "todo", "pomodoro", "cpu", "ram", "gpu"].map(String::from).to_vec(),
+            gpu: "auto".into(),
+            pomodoro: PomodoroConfig::default(),
+            media: MediaConfig::default(),
+            weather: WeatherConfig::default(),
+            todo: TodoConfig::default(),
+            fan: FanConfig::default(),
+            net: NetConfig::default(),
+            disk: DiskConfig::default(),
+            clock: ClockConfig::default(),
+            countdown: CountdownConfig::default(),
+            gap: 4,
+            drawer: DrawerConfig::default(),
+            updates: UpdateConfig::default(),
+            alerts: BTreeMap::new(),
+            positions: Self::default_positions(),
+            looks: BTreeMap::new(),
+            displays: BTreeMap::new(),
+        }
+    }
+}
+
+impl Default for PomodoroConfig {
+    fn default() -> Self {
+        Self {
+            style: TimerStyle::Pill,
+            focus_minutes: 25,
+            short_break_minutes: 5,
+            long_break_minutes: 15,
+            rounds: 4,
+            auto_start: true,
+            focus_color: "#FF7A5C".into(),
+            break_color: "#4CBF6B".into(),
+            sound: true,
+            chime: Chime::Bell,
+            volume: 70,
+        }
+    }
+}
+
+impl Default for TodoConfig {
+    fn default() -> Self {
+        Self { open_on_hover: false, show_next: true }
+    }
+}
+
+impl Default for FanConfig {
+    fn default() -> Self {
+        Self { source: FanSource::Fastest, animate: true }
+    }
+}
+
+impl Default for DiskConfig {
+    fn default() -> Self {
+        Self { drive: "C".into() }
+    }
+}
+
+impl Default for ClockConfig {
+    fn default() -> Self {
+        Self { city: "Tokyo".into(), hour12: false }
+    }
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self { max_width: 150, cover: true, progress: true, card: true, open_on_hover: true }
+    }
+}
+
+impl Config {
+    /// Cuaca menempati tempat yang sama dengan cuaca bawaan Windows; sisanya di dekat tray.
+    pub fn default_positions() -> BTreeMap<String, Position> {
+        BTreeMap::from([("weather".into(), Position { side: Side::Left, offset: 8, attached: None })])
+    }
+
+    pub fn path() -> PathBuf {
+        data_file("config.toml")
+    }
+
+    pub fn modified() -> Option<SystemTime> {
+        modified(&Self::path())
+    }
+
+    pub fn load() -> Result<Self, String> {
+        match std::fs::read_to_string(Self::path()) {
+            Ok(text) => Self::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let cfg = Self::default();
+                cfg.save();
+                Ok(cfg)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        // Notepad bisa menambahkan BOM di awal file.
+        let mut cfg: Self =
+            toml::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.message().to_string())?;
+        cfg.refresh_ms = cfg.refresh_ms.clamp(500, 60_000);
+        cfg.media.max_width = cfg.media.max_width.clamp(60, 600);
+        let p = &mut cfg.pomodoro;
+        for minutes in [&mut p.focus_minutes, &mut p.short_break_minutes, &mut p.long_break_minutes] {
+            *minutes = (*minutes).clamp(1, 600);
+        }
+        p.rounds = p.rounds.clamp(1, 8);
+        p.volume = p.volume.min(100);
+        cfg.gap = cfg.gap.clamp(0, 60);
+        for position in cfg.positions.values_mut() {
+            position.offset = position.offset.clamp(-100, 20_000);
+        }
+        for (id, look) in &mut cfg.looks {
+            let zoom = match look.size.take() {
+                Some(Size::Small) => 85,
+                Some(Size::Large) => 120,
+                _ => continue,
+            };
+            cfg.displays.entry(id.clone()).or_insert(Display { zoom, ..Display::default() });
+        }
+        for display in cfg.displays.values_mut() {
+            display.zoom = display.zoom.clamp(*ZOOM.start(), *ZOOM.end());
+        }
+        // Laci tidak bisa berisi dirinya sendiri.
+        let mut seen = vec![DRAWER.to_string()];
+        cfg.drawer.items.retain(|m| !seen.contains(m) && { seen.push(m.clone()); true });
+        let mut seen = Vec::new();
+        cfg.modules.retain(|m| !seen.contains(m) && { seen.push(m.clone()); true });
+        Ok(cfg)
+    }
+
+    pub fn save(&self) {
+        self.save_to(&Self::path());
+    }
+
+    pub fn save_to(&self, path: &Path) {
+        // File yang rusak disalin dulu, supaya isinya tidak hilang tertimpa.
+        if std::fs::read_to_string(path).is_ok_and(|old| Self::parse(&old).is_err()) {
+            let _ = std::fs::copy(path, path.with_extension("toml.bak"));
+        }
+        if let Ok(body) = toml::to_string_pretty(self) {
+            let text = format!(
+                "# Perubahan di file ini langsung dipakai begitu disimpan.\n\
+                 # Lebih mudah diatur dari aplikasi Sekilas (Win+R, ketik `sekilas`).\n\
+                 # Gaya  : [looks.cpu] shape = bar | ring | line | graph | text\n\
+                 #         color = \"auto\" atau \"#RRGGBB\"\n\
+                 #         label = true/false, card = true/false\n\
+                 # Ukuran: [displays.cpu] mode = auto | full | compact | mini, zoom = 70 sampai 125\n\n{body}"
+            );
+            let _ = write_atomic(path, &text);
+        }
+    }
+
+    /// Menyalakan modul baru untuk setelan dari versi 1, tanpa mengubah yang lain.
+    /// `None` kalau `text` bukan dari versi 1.
+    pub fn upgraded(text: &str) -> Option<Self> {
+        let old = text.lines().take_while(|line| !line.starts_with('[')).all(|line| !line.starts_with("enabled"));
+        let mut cfg = Self::parse(text).ok().filter(|_| old)?;
+        for id in ["media", "todo", "fan"] {
+            if !cfg.shows(id) {
+                cfg.modules.push(id.into());
+            }
+        }
+        Some(cfg)
+    }
+
+    pub fn shows(&self, id: &str) -> bool {
+        self.modules.iter().any(|m| m == id)
+    }
+
+    pub fn toggle(&mut self, id: &str) {
+        if self.shows(id) {
+            self.modules.retain(|m| m != id);
+        } else {
+            self.modules.push(id.into());
+        }
+    }
+
+    /// Apakah modul ini disimpan di laci. Kalau lacinya dimatikan, isinya kembali ke taskbar.
+    pub fn in_drawer(&self, id: &str) -> bool {
+        self.shows(DRAWER) && self.drawer.items.iter().any(|m| m == id)
+    }
+
+    /// Apakah modul ini punya tempat sendiri di taskbar.
+    pub fn on_bar(&self, id: &str) -> bool {
+        self.shows(id) && !self.in_drawer(id)
+    }
+
+    /// Memasukkan ke laci atau mengeluarkannya. Lacinya ikut dinyalakan kalau perlu.
+    pub fn set_in_drawer(&mut self, id: &str, inside: bool) {
+        if id == DRAWER {
+            return;
+        }
+        self.drawer.items.retain(|m| m != id);
+        if inside {
+            self.drawer.items.push(id.into());
+            for needed in [id, DRAWER] {
+                if !self.shows(needed) {
+                    self.modules.push(needed.into());
+                }
+            }
+        }
+    }
+
+    pub fn look(&self, id: &str) -> Look {
+        self.looks.get(id).cloned().unwrap_or_default()
+    }
+
+    pub fn display(&self, id: &str) -> Display {
+        self.displays.get(id).copied().unwrap_or_default()
+    }
+
+    pub fn set_display(&mut self, id: &str, display: Display) {
+        if display == Display::default() {
+            self.displays.remove(id);
+        } else {
+            self.displays.insert(id.into(), display);
+        }
+    }
+}
+
+/// File data di sebelah exe.
+pub fn data_file(name: &str) -> PathBuf {
+    std::env::current_exe().unwrap_or_default().with_file_name(name)
+}
+
+pub fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// Widget dan jendela pengaturan membaca file yang sama, jadi isinya diganti sekaligus.
+pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    let draft = path.with_extension("tmp");
+    std::fs::write(&draft, text)?;
+    std::fs::rename(&draft, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_1_settings_gain_the_new_modules_once() {
+        let old = "refresh_ms = 2000\nmodules = [\"pomodoro\", \"cpu\"]\n[pomodoro]\nfocus_minutes = 50\n";
+        let cfg = Config::upgraded(old).unwrap();
+        assert_eq!(cfg.modules, ["pomodoro", "cpu", "media", "todo", "fan"]);
+        assert_eq!((cfg.refresh_ms, cfg.pomodoro.focus_minutes), (2000, 50));
+        assert!(Config::upgraded(&toml::to_string_pretty(&cfg).unwrap()).is_none());
+    }
+
+    #[test]
+    fn partial_file_keeps_defaults_and_clamps() {
+        let cfg = Config::parse(
+            "\u{feff}refresh_ms = 1\nmodules = [\"cpu\", \"cpu\", \"gpu\"]\n[pomodoro]\nfocus_minutes = 0\n\
+             [looks.cpu]\nshape = \"ring\"\ncolor = \"#FF8800\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.refresh_ms, 500);
+        assert_eq!(cfg.modules, ["cpu", "gpu"]);
+        assert_eq!(cfg.pomodoro.focus_minutes, 1);
+        assert_eq!(cfg.pomodoro.rounds, 4);
+        assert_eq!(cfg.look("cpu").shape, Shape::Ring);
+        assert_eq!(cfg.look("cpu").rgb(), Some(0xFF8800));
+        assert!(cfg.look("cpu").label);
+        assert_eq!(cfg.look("gpu"), Look::default());
+    }
+
+    #[test]
+    fn round_trips_through_toml() {
+        let mut cfg = Config::default();
+        cfg.looks.insert("cpu".into(), Look { shape: Shape::Graph, ..Look::default() });
+        cfg.positions.insert("cpu".into(), Position { side: Side::Right, offset: 40, attached: Some(true) });
+        cfg.set_display("cpu", Display { mode: Mode::Mini, zoom: 110 });
+        assert_eq!(Config::parse(&toml::to_string_pretty(&cfg).unwrap()).unwrap(), cfg);
+    }
+
+    #[test]
+    fn old_indicator_sizes_become_zoom_once() {
+        let cfg = Config::parse("[looks.cpu]\nsize = \"large\"\n[looks.ram]\nsize = \"normal\"\n").unwrap();
+        assert_eq!((cfg.display("cpu").zoom, cfg.display("ram").zoom), (120, 100));
+        let saved = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!saved.contains("size ="));
+        assert_eq!(Config::parse(&saved).unwrap(), cfg);
+    }
+
+    #[test]
+    fn switching_the_drawer_off_returns_its_modules() {
+        let mut cfg = Config { modules: vec!["cpu".into()], ..Config::default() };
+        cfg.set_in_drawer("cpu", true);
+        cfg.set_in_drawer(DRAWER, true);
+        assert_eq!(cfg.drawer.items, ["cpu"]);
+        assert!(cfg.on_bar(DRAWER) && !cfg.on_bar("cpu"));
+        cfg.toggle(DRAWER);
+        assert!(cfg.on_bar("cpu"));
+        cfg.set_in_drawer("cpu", false);
+        assert!(cfg.drawer.items.is_empty() && cfg.on_bar("cpu"));
+    }
+
+    #[test]
+    fn broken_file_is_an_error() {
+        assert!(Config::parse("modules = [").is_err());
+        assert!(Config::parse("[looks.cpu]\nshape = \"kotak\"").is_err());
+    }
+}
