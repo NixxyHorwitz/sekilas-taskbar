@@ -4,7 +4,7 @@ use super::{Painter, Panel, Response};
 use crate::canvas::Area;
 use crate::config::Config;
 use crate::modules::Module;
-use crate::modules::prayer::{NAMES, clock, date, next, now, remaining};
+use crate::modules::prayer::{NAMES, clock, date, next, remaining};
 use crate::render::{Face, Theme};
 use windows::Win32::Graphics::Gdi::{DT_CENTER, DT_LEFT, DT_RIGHT};
 
@@ -81,9 +81,9 @@ impl Panel for PrayerPanel {
             times: times.map(clock),
             index: next.index,
             tomorrow: next.at > 1440.0,
-            left: remaining(next.at),
+            left: remaining(&next),
             share: next.share,
-            day: now().0,
+            day: next.now.day,
         });
         std::mem::replace(&mut self.shown, shown.clone()) != shown
     }

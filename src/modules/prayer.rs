@@ -80,17 +80,34 @@ pub fn times(latitude: f64, longitude: f64, day: i64, offset: i64, adjust: i32) 
     Some([noon - fajr + safe, noon - horizon - safe, noon + safe, noon + asr + safe, noon + horizon + safe, noon + isha + safe])
 }
 
-/// Hari ini, menit sejak tengah malam, dan selisih dengan UTC dalam menit.
-pub fn now() -> (i64, f64, i64) {
+/// Satu saat di zona waktu tempat salatnya.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Moment {
+    pub day: i64,
+    /// Menit sejak tengah malam.
+    pub minute: f64,
+    /// Selisih dengan UTC, dalam menit.
+    offset: i64,
+}
+
+/// `universal` adalah menit UTC sejak 1 Januari 1970, dan `laptop` selisih zona laptop.
+fn moment(universal: f64, laptop: i64, longitude: f64) -> Moment {
+    // Jam laptop dipakai selama masuk akal untuk tempat itu. Kalau tidak, misalnya laptop sedang
+    // di negara lain, dipakai zona menurut letak mataharinya.
+    let near = (laptop as f64 - 4.0 * longitude).abs() <= 150.0;
+    let offset = if near { laptop } else { (longitude / 15.0).round() as i64 * 60 };
+    let local = universal + offset as f64;
+    Moment { day: (local / 1440.0).floor() as i64, minute: local.rem_euclid(1440.0), offset }
+}
+
+pub fn now(longitude: f64) -> Moment {
     let minutes = |t: SYSTEMTIME| {
         let day = days_from_civil(t.wYear.into(), t.wMonth.into(), t.wDay.into());
-        (day, day * 1440 + i64::from(t.wHour) * 60 + i64::from(t.wMinute), f64::from(t.wSecond) / 60.0)
+        day as f64 * 1440.0 + f64::from(t.wHour) * 60.0 + f64::from(t.wMinute) + f64::from(t.wSecond) / 60.0
     };
-    let (local, utc) = unsafe { (GetLocalTime(), GetSystemTime()) };
-    let ((day, total, seconds), (_, universal, _)) = (minutes(local), minutes(utc));
+    let (local, universal) = unsafe { (minutes(GetLocalTime()), minutes(GetSystemTime())) };
     // Semua zona waktu berkelipatan 15 menit; pembulatan ini juga menutup pergantian menit.
-    let offset = ((total - universal) as f64 / 15.0).round() as i64 * 15;
-    (day, (total - day * 1440) as f64 + seconds, offset)
+    moment(universal, ((local - universal) / 15.0).round() as i64 * 15, longitude)
 }
 
 pub fn clock(minutes: f64) -> String {
@@ -105,12 +122,18 @@ pub struct Next {
     pub at: f64,
     /// Bagian waktu yang sudah lewat sejak salat sebelumnya.
     pub share: f32,
+    pub now: Moment,
 }
 
 pub fn next(cfg: &Config) -> Option<(String, [f64; 6], Next)> {
     let (city, latitude, longitude) = place(cfg)?;
-    let (day, minute, offset) = now();
-    let on = |day| times(latitude, longitude, day, offset, cfg.prayer.adjust);
+    let (today, next) = next_after(now(longitude), latitude, longitude, cfg.prayer.adjust)?;
+    Some((city, today, next))
+}
+
+fn next_after(now: Moment, latitude: f64, longitude: f64, adjust: i32) -> Option<([f64; 6], Next)> {
+    let Moment { day, minute, offset } = now;
+    let on = |day| times(latitude, longitude, day, offset, adjust);
     let (today, tomorrow, yesterday) = (on(day)?, on(day + 1)?, on(day - 1)?);
     let due = (0..6).filter(|&i| i != SUNRISE).find(|&i| today[i].ceil() > minute);
     let (index, at) = due.map_or((0, tomorrow[0] + 1440.0), |i| (i, today[i]));
@@ -121,12 +144,12 @@ pub fn next(cfg: &Config) -> Option<(String, [f64; 6], Next)> {
         (_, i) => today[i - 1],
     };
     let share = ((minute - before) / (at - before)).clamp(0.0, 1.0) as f32;
-    Some((city, today, Next { index, at, share: (share * 100.0).round() / 100.0 }))
+    Some((today, Next { index, at, share: (share * 100.0).round() / 100.0, now }))
 }
 
 /// "1 j 20 m lagi"
-pub fn remaining(at: f64) -> String {
-    let left = (at.ceil() - now().1).ceil().max(0.0) as i64;
+pub fn remaining(next: &Next) -> String {
+    let left = (next.at.ceil() - next.now.minute).ceil().max(0.0) as i64;
     if left >= 60 { format!("{} j {} m lagi", left / 60, left % 60) } else { format!("{left} m lagi") }
 }
 
@@ -156,7 +179,7 @@ impl Module for Prayer {
                 action: 0,
             }];
         };
-        let (name, time, left) = (NAMES[next.index], clock(next.at), remaining(next.at));
+        let (name, time, left) = (NAMES[next.index], clock(next.at), remaining(&next));
         let ring = || Element::Mark {
             mark: Mark::Ring { level: next.share, text: String::new(), glyph: Some('\u{E708}'), color: Some(GREEN) },
             action: 0,
@@ -189,7 +212,7 @@ impl Module for Prayer {
             return None;
         }
         let (city, latitude, longitude) = place(cfg)?;
-        let (day, minute, offset) = now();
+        let Moment { day, minute, offset } = now(longitude);
         let today = times(latitude, longitude, day, offset, cfg.prayer.adjust)?;
         // Hanya di menitnya sendiri, jadi laptop yang baru bangun tidak memberi tahu terlambat.
         let due = (0..6).find(|&i| i != SUNRISE && (0.0..1.0).contains(&(minute - today[i].ceil())))?;
@@ -277,7 +300,16 @@ mod tests {
         cfg.prayer.city = "Medan".into();
         assert_eq!(place(&cfg).unwrap().0, "Medan");
         let (_, today, next) = next(&cfg).unwrap();
-        assert!(next.index != SUNRISE && next.at > now().1 - 1.0 && today.is_sorted() && (0.0..=1.0).contains(&next.share));
+        assert!(next.index != SUNRISE && next.at > next.now.minute - 1.0 && today.is_sorted() && (0.0..=1.0).contains(&next.share));
+        // Laptop yang jamnya WIB, UTC, atau New York harus menunjukkan jadwal Medan yang sama.
+        for hour in 0..24 {
+            let at = |laptop| {
+                let (today, next) = next_after(moment(29_000_000.0 + 60.0 * hour as f64, laptop, 98.67), 3.59, 98.67, 0).unwrap();
+                assert!(today[0] > 240.0 && today[5] < 1260.0 && today.is_sorted() && next.at >= next.now.minute, "{today:?}");
+                (next.index, clock(next.at), remaining(&next))
+            };
+            assert!(at(420) == at(0) && at(0) == at(-300), "jam {hour}");
+        }
         assert_eq!([clock(minutes("04:17") + 0.2), clock(1441.0)], ["04:18", "00:01"]);
     }
 }
