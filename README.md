@@ -21,22 +21,30 @@ File exe-nya belum ditandatangani, jadi Windows SmartScreen mungkin bertanya saa
 
 ## Yang bisa dilakukan
 
-<p align="center"><img src="docs/popup.png" alt="Menu klik kanan, cuaca, lagu, to-do, dan laci"></p>
+<p align="center"><img src="docs/popup.png" alt="Menu klik kanan, cuaca, kalender, jadwal salat, lagu, to-do, dan laci"></p>
 
 | Modul | Klik kiri di taskbar |
 | --- | --- |
-| Laci | Membuka modul-modul yang disimpan di dalamnya |
+| Laci, sampai tiga | Membuka modul-modul yang disimpan di dalamnya |
+| Sistem | Gabungan statistik dengan grafik, tiap inti prosesor, dan aplikasi terberat |
 | Cuaca | Prakiraan per jam dan enam hari |
 | Lagu | Detail, progres, dan kontrol lengkap |
+| Volume dan mikrofon | Penggeser, volume per aplikasi, dan senyap |
 | To-do dan catatan | Daftar yang bisa langsung diisi |
 | Pomodoro | Mulai atau jeda, dengan enam gaya dan bunyi saat berganti fase |
-| CPU, RAM, GPU, suhu GPU, penyimpanan, baterai | Task Manager atau setelan Windows terkait |
-| Kipas | Kipas kecil yang berputar mengikuti RPM asli |
-| Internet, jam dunia, hitung mundur | Diatur lewat klik kanan |
+| CPU, RAM, GPU, suhu GPU, penyimpanan, baterai, internet | Pop-up detail |
+| Kipas | Berputar mengikuti RPM asli, dengan pop-up detail |
+| Kalender | Kalender sebulan |
+| Jadwal salat | Semua waktu hari ini, dengan pengingat |
+| Stopwatch | Mulai atau berhenti |
+| Tombol cepat | Tangkap layar, kunci laptop, dan tautan pilihan sendiri |
+| Jam dunia, hitung mundur | Diatur lewat klik kanan |
 
 - **Menyesuaikan ruang.** Tiap modul punya tampilan Lengkap, Ringkas, dan Mini. Pilihan Otomatis meringkas sendiri saat taskbar penuh.
+- **Merapat sendiri.** Ruang kosong antar modul ditutup otomatis, dan bisa dimatikan.
+- **Banyak gaya.** Setiap modul punya beberapa bentuk yang bisa dipilih.
 - **Geser dan ubah ukuran.** Seret modul ke mana saja di taskbar. Ctrl+gulir mengubah ukurannya dari 70 sampai 125 persen.
-- **Laci.** Seret modul ke atas tombol laci untuk menggabungkannya. Isinya tetap bisa dipakai dari dalam laci.
+- **Gabungkan.** Seret modul ke atas modul lain, tahan sebentar, lalu lepas. Hasilnya laci, atau tampilan sistem yang lebih detail kalau keduanya statistik.
 - **Menu klik kanan yang jelas.** Semua pilihan satu modul terlihat sekaligus, dan perubahannya langsung tampil.
 - **Pembaruan.** Sekilas memberi tahu saat ada versi baru. Tidak ada yang dipasang tanpa persetujuan.
 

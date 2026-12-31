@@ -8,7 +8,7 @@ mod pages;
 mod preview;
 mod style;
 
-use crate::config::{Config, DRAWER, modified};
+use crate::config::{Config, DRAWERS, SYSTEM, modified};
 use crate::modules::{self, Detail, Element, Module, glyph};
 use crate::platform;
 use crate::store::{History, Notebook};
@@ -26,8 +26,10 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, PCWSTR, Result, w};
 
-const TITLE: PCWSTR = w!("Pengaturan Sekilas");
-const HOOK_CLASS: PCWSTR = w!("SekilasSettings");
+const TEST: bool = cfg!(debug_assertions);
+const TITLE: PCWSTR = if TEST { w!("Pengaturan Sekilas Uji") } else { w!("Pengaturan Sekilas") };
+const HOOK_CLASS: PCWSTR = if TEST { w!("SekilasSettingsUji") } else { w!("SekilasSettings") };
+const INSTANCE: PCWSTR = if TEST { w!("Local\\SekilasSettingsUji") } else { w!("Local\\SekilasSettingsInstance") };
 /// Dikirim instance kedua: tampilkan jendela, di halaman modul `wparam - 1` kalau bukan nol.
 const WM_SHOW: u32 = WM_APP + 10;
 const POLL: Duration = Duration::from_millis(500);
@@ -61,6 +63,8 @@ struct App {
     bar: Option<Taskbar>,
     /// Modul yang sedang digeser di peta, dan titik yang dipegang mouse.
     drag: Option<(usize, f32)>,
+    /// Modul yang sedang ditindih saat menggeser di peta, dan sejak kapan.
+    over: Option<(usize, Instant)>,
     running: bool,
     autostart: bool,
     starting: Option<Instant>,
@@ -75,7 +79,14 @@ struct App {
 /// Penjelasan singkat tiap modul.
 fn about(id: &str) -> &'static str {
     match id {
-        DRAWER => "Menyimpan modul lain di balik satu tombol",
+        id if DRAWERS.contains(&id) => "Menyimpan modul lain di balik satu tombol",
+        SYSTEM => "Beberapa statistik jadi satu, dengan rincian lengkap saat diklik",
+        "volume" => "Volume laptop dan tiap aplikasi, bisa digulir langsung di taskbar",
+        "mic" => "Menyalakan dan mematikan mikrofon dengan sekali klik",
+        "calendar" => "Tanggal hari ini dan kalender sebulan",
+        "stopwatch" => "Penghitung waktu dengan jeda dan ulang",
+        "prayer" => "Waktu salat berikutnya, dihitung di komputer ini",
+        "actions" => "Tangkap layar, kunci laptop, dan pintasan milikmu",
         "weather" => "Suhu, kondisi, dan prakiraan enam hari",
         "media" => "Lagu yang sedang diputar, cover, dan kontrolnya",
         "todo" => "Daftar tugas dan catatan yang terbuka di atas taskbar",
@@ -124,6 +135,7 @@ impl App {
             search: Search::default(),
             bar: None,
             drag: None,
+            over: None,
             running: widget_window().is_some(),
             autostart: platform::autostart_enabled(),
             starting: None,
@@ -220,31 +232,21 @@ impl App {
 
     /// Tampilan modul saat ini, atau contoh kalau sedang tidak ada isinya.
     fn sample(&self, index: usize, detail: Detail) -> Vec<Element> {
-        let elements = modules::view(&self.modules, index, &self.cfg, detail);
-        if !elements.is_empty() || self.modules[index].id() != "media" {
-            return elements;
+        self.sample_with(&self.cfg, index, detail)
+    }
+
+    fn sample_with(&self, cfg: &Config, index: usize, detail: Detail) -> Vec<Element> {
+        let elements = modules::view(&self.modules, index, cfg, detail);
+        if elements.is_empty() && self.modules[index].id() == "media" {
+            return modules::media::show(modules::media::example(), cfg, detail);
         }
-        let media = &self.cfg.media;
-        let mini = detail == Detail::Mini;
-        let mut elements = vec![
-            Element::Song {
-                cover: (media.cover || mini).then_some(None),
-                progress: (media.progress && !mini).then_some(0.4),
-                card: media.card && !mini,
-                playing: true,
-                action: 0,
-            },
-            Element::Text { title: "Judul lagu".into(), subtitle: "Penyanyi".into(), max_width: media.max_width, action: 0 },
-            Element::Button { glyph: '\u{E892}', action: 0 },
-            Element::Button { glyph: '\u{E769}', action: 0 },
-            Element::Button { glyph: '\u{E893}', action: 0 },
-        ];
-        elements.truncate(match detail {
-            Detail::Full => 5,
-            Detail::Compact => 2,
-            Detail::Mini => 1,
-        });
         elements
+    }
+
+    /// Laci tambahan baru ditampilkan setelah dipakai.
+    fn listed(&self) -> Vec<usize> {
+        let used = |id: &str| !DRAWERS[1..].contains(&id) || self.cfg.shows(id);
+        (0..self.modules.len()).filter(|&i| used(self.modules[i].id())).collect()
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
@@ -286,7 +288,7 @@ impl App {
                 ui.add_space(10.0);
                 ui.label(egui::RichText::new("Modul").font(text(12.0)).color(p.dim));
             });
-            for index in 0..self.modules.len() {
+            for index in self.listed() {
                 let (id, name) = (self.modules[index].id(), self.modules[index].name());
                 self.link(ui, Page::Module(index), glyph(id), name, Some(self.cfg.shows(id)));
             }
@@ -521,7 +523,7 @@ extern "system" fn hook_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
 pub fn run(page: &str) -> Result<()> {
     let index = modules::IDS.iter().position(|id| *id == page);
     unsafe {
-        let _mutex = CreateMutexW(None, true, w!("Local\\SekilasSettingsInstance"))?;
+        let _mutex = CreateMutexW(None, true, INSTANCE)?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if let Some(running) = hook_window() {
                 let mut pid = 0;

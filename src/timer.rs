@@ -128,12 +128,12 @@ impl Theme {
                 let size = if small { 13.0 } else { 16.0 };
                 let mut right = first.x + width;
                 if t.detail == Detail::Mini {
-                    self.flip_card(canvas, first, &t.short, size, ink);
+                    self.flip_card(canvas, first, (0, &t.short), size, ink);
                 } else {
                     let (minutes, seconds) = t.time.split_once(':').unwrap_or((&t.time, ""));
                     let second = Area { x: right + self.px(COLON), ..first };
-                    self.flip_card(canvas, first, minutes, size, ink);
-                    self.flip_card(canvas, second, seconds, size, ink);
+                    self.flip_card(canvas, first, (0, minutes), size, ink);
+                    self.flip_card(canvas, second, (1, seconds), size, ink);
                     for dy in [-4.0, 4.0] {
                         let dot = (right + self.px(COLON / 2.0), top + height / 2.0 + self.px(dy));
                         canvas.fill(Area::circle(dot.0, dot.1, self.px(1.4)), self.px(1.4), color);
@@ -269,7 +269,19 @@ impl Theme {
         canvas.shape(Area::new(a.x, a.y, a.w, 15.0 * u), LEAF, (a.y, a.y + 14.0 * u), leaf);
     }
 
-    fn flip_card(&self, canvas: &mut Canvas, a: Area, text: &str, size: f32, ink: u32) {
+    /// Menggambar kartu ke-`index`, sambil melipat kalau angkanya baru saja berganti.
+    pub fn folding(&self, canvas: &mut Canvas, a: Area, (index, text): (usize, &str), draw: impl Fn(&mut Canvas, &str)) {
+        match self.fold.as_ref().and_then(|f| Some((f.old.get(index)?, f.progress))) {
+            Some((old, progress)) if old != text => canvas.flap(a, progress, |c| draw(c, old), |c| draw(c, text)),
+            _ => draw(canvas, text),
+        }
+    }
+
+    fn flip_card(&self, canvas: &mut Canvas, a: Area, card: (usize, &str), size: f32, ink: u32) {
+        self.folding(canvas, a, card, |canvas, text| self.still_card(canvas, a, text, size, ink));
+    }
+
+    fn still_card(&self, canvas: &mut Canvas, a: Area, text: &str, size: f32, ink: u32) {
         let radius = self.px(4.0);
         let colors = if self.is_light() { (0xFFFFFFFF, 0xFFE9EBF0) } else { (0xFF3A3C44, 0xFF26272D) };
         canvas.gradient(a, radius, colors, (a.y, a.y + a.h));
@@ -284,7 +296,7 @@ impl Theme {
 mod tests {
     use super::*;
     use crate::modules::Element;
-    use crate::modules::pomodoro::STYLES;
+    use crate::modules::pomodoro::{KINDS, STYLES};
 
     fn timer(style: TimerStyle, detail: Detail, level: f32, running: bool) -> Timer {
         Timer {
@@ -307,9 +319,54 @@ mod tests {
     #[test]
     fn every_style_gets_narrower_with_less_detail() {
         let theme = Theme::new(96, false);
-        for (style, name) in STYLES {
+        for (style, (_, name)) in KINDS.into_iter().zip(STYLES) {
             let widths = [Detail::Full, Detail::Compact, Detail::Mini].map(|d| theme.timer_width(&timer(style, d, 0.7, true)));
             assert!(widths[0] > widths[1] && widths[1] > widths[2] && widths[2] <= 40.0, "{name}: {widths:?}");
+        }
+    }
+
+    /// Gambar kartu di tengah pergantian dari `old`, dicampur dengan warna taskbar.
+    fn folded(light: bool, detail: Detail, old: &[&str], progress: f32) -> (usize, Vec<u32>) {
+        let mut theme = Theme::new(192, light);
+        theme.fold = Some(crate::render::Fold { old: old.iter().map(|s| s.to_string()).collect(), progress });
+        let mut canvas = Canvas::new(8, 8).unwrap();
+        let elements = [Element::Timer(timer(TimerStyle::Flip, detail, 0.7, true))];
+        let width = theme.widths(&elements, 1.0).ideal;
+        theme.paint(&mut canvas, &elements, (width, 96), 1.0, None).unwrap();
+        (width as usize, canvas.pixels())
+    }
+
+    #[test]
+    fn cards_fold_from_the_old_number_to_the_new_one() {
+        for light in [false, true] {
+            let old = ["17", "43"];
+            let still = folded(light, Detail::Full, &["17", "42"], 0.0).1;
+            let steps: Vec<_> = [0.25, 0.5, 0.75].map(|p| folded(light, Detail::Full, &old, p).1).into();
+            assert!(steps.iter().all(|s| *s != still) && steps[0] != steps[1] && steps[1] != steps[2]);
+            assert!(folded(light, Detail::Full, &old, 1.0).1 == still, "berakhir di angka baru");
+            // Alpha tidak boleh lebih kecil dari warnanya, karena Windows menganggapnya cahaya.
+            assert!(steps.iter().flatten().all(|p| [16, 8, 0].iter().all(|s| p >> s & 0xFF <= p >> 24)));
+        }
+    }
+
+    /// Urutan animasinya berjajar: `cargo test fold_sheet -- --ignored`.
+    #[test]
+    #[ignore]
+    fn fold_sheet() {
+        for (light, name) in [(false, "gelap"), (true, "terang")] {
+            let steps: Vec<_> = (0..=8).map(|k| folded(light, Detail::Full, &["18", "00"], k as f32 / 8.0)).collect();
+            let back: u32 = if light { 0xEEEFF3 } else { 0x1C1D20 };
+            let mut text = String::from("P3\n");
+            text += &format!("{} 96\n255\n", steps.iter().map(|s| s.0).sum::<usize>());
+            for y in 0..96 {
+                for p in steps.iter().flat_map(|(w, pixels)| &pixels[y * w..(y + 1) * w]) {
+                    for s in [16, 8, 0] {
+                        let value = (p >> s & 0xFF) + (back >> s & 0xFF) * (255 - (p >> 24)) / 255;
+                        text += &format!("{} ", value.min(255));
+                    }
+                }
+            }
+            std::fs::write(std::env::temp_dir().join(format!("lipat-{name}.ppm")), text).unwrap();
         }
     }
 
@@ -322,7 +379,7 @@ mod tests {
             let theme = Theme::new(192, light);
             let mut canvas = Canvas::new(8, 8).unwrap();
             let back = if light { 0xEEEFF3 } else { 0x1C1D20 };
-            for (style, _) in STYLES {
+            for style in KINDS {
                 let mut rows = vec![Vec::new(); 96];
                 for (level, running, hover) in [(0.7, true, None), (0.25, true, None), (1.0, false, None), (0.7, true, Some(0))] {
                     for detail in [Detail::Full, Detail::Compact, Detail::Mini] {

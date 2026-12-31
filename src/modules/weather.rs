@@ -1,7 +1,7 @@
 //! Cuaca dari Open-Meteo (gratis, tanpa akun). Yang dikirim hanya nama kota pilihan pengguna
 //! dan koordinat kota itu; lokasi perangkat tidak pernah dibaca.
 
-use super::{Clicked, Detail, Element, MenuEntry, Module, Notice, Sky};
+use super::{Cell, Clicked, Detail, Element, MenuEntry, Module, Notice, Sky, Style};
 use crate::config::{Config, WeatherConfig};
 use crate::popup::Panel;
 use crate::popup::weather::WeatherPanel;
@@ -224,6 +224,20 @@ pub fn degrees(celsius: f64, fahrenheit: bool) -> String {
     format!("{:.0}°", value.round() + 0.0)
 }
 
+const STYLES: &[Style] =
+    &[("ikon", "Ikon"), ("kartu", "Kartu langit"), ("besar", "Suhu besar"), ("rinci", "Rinci"), ("teks", "Teks saja")];
+
+/// Warna langit untuk latar kartu. Setengah tembus supaya tulisannya terbaca di kedua tema.
+fn tint(sky: Sky, night: bool) -> (u32, u32) {
+    match sky {
+        _ if night => (0x803A_4A86, 0x8022_2B57),
+        Sky::Clear | Sky::PartlyCloudy => (0x7046_9CF0, 0x7085_C3FA),
+        Sky::Rain | Sky::Drizzle => (0x704B_6C93, 0x7068_8FB8),
+        Sky::Storm => (0x804E_4A78, 0x806E_6A9C),
+        _ => (0x707C_8CA6, 0x7097_A6BE),
+    }
+}
+
 impl Module for Weather {
     fn id(&self) -> &'static str {
         "weather"
@@ -235,6 +249,8 @@ impl Module for Weather {
 
     fn view(&self, cfg: &Config, detail: Detail) -> Vec<Element> {
         let message = |top: &str, bottom: &str| (Sky::Unknown, false, top.to_string(), bottom.to_string());
+        let style = self.style(cfg);
+        let mut report = None;
         let (sky, night, mut top, mut bottom) = if cfg.weather.city.is_empty() {
             message("Cuaca", "Klik, pilih kota")
         } else {
@@ -246,6 +262,7 @@ impl Module for Weather {
                     let (sky, condition) = describe(r.code);
                     let unit = if cfg.weather.fahrenheit { "F" } else { "C" };
                     let temperature = degrees(r.temperature, cfg.weather.fahrenheit);
+                    report = Some(r.clone());
                     if detail == Detail::Full {
                         (sky, r.night, format!("{temperature}{unit}  {}", r.city), condition.to_string())
                     } else {
@@ -260,7 +277,41 @@ impl Module for Weather {
         if detail == Detail::Mini {
             top.clear();
         }
-        vec![Element::Weather { sky, night, top, bottom, action: 0 }]
+        let Some(report) = report.filter(|_| style != "ikon") else {
+            return vec![Element::Weather { sky, night, top, bottom, action: 0 }];
+        };
+        let icon = || Element::Weather { sky, night, top: String::new(), bottom: String::new(), action: 0 };
+        let info = |top: &str, bottom: &str| Element::Info { glyph: None, top: top.into(), bottom: bottom.into(), widest: "", action: 0 };
+        let temperature = degrees(report.temperature, cfg.weather.fahrenheit);
+        let condition = describe(report.code).1;
+        match (style, detail) {
+            ("kartu", _) => vec![Element::Back { tint: Some(tint(sky, night)) }, Element::Weather { sky, night, top, bottom, action: 0 }],
+            ("besar", Detail::Full) => vec![icon(), Element::Big { text: temperature, widest: "", action: 0 }, info(&report.city, condition)],
+            ("besar", Detail::Compact) => vec![icon(), Element::Big { text: temperature, widest: "", action: 0 }],
+            ("besar", Detail::Mini) => vec![Element::Big { text: temperature, widest: "", action: 0 }],
+            ("teks", Detail::Full) => vec![info(&format!("{temperature} {}", report.city), condition)],
+            ("teks", Detail::Compact) => vec![info(&temperature, condition)],
+            ("teks", Detail::Mini) => vec![info(&temperature, "")],
+            ("rinci", Detail::Full) => {
+                let cell = |label: &str, value: String| Cell { label: label.into(), value, widest: "", heat: 0.0 };
+                let today = report.days.first();
+                let mut cells = vec![
+                    cell("Terasa", degrees(report.feels_like, cfg.weather.fahrenheit)),
+                    cell("Lembap", format!("{:.0}%", report.humidity)),
+                ];
+                if let Some(day) = today {
+                    cells.push(cell("Hujan", format!("{:.0}%", day.rain)));
+                    cells.push(cell("Maks", degrees(day.high, cfg.weather.fahrenheit)));
+                }
+                vec![Element::Weather { sky, night, top: temperature, bottom: condition.into(), action: 0 }, Element::Table { cells, action: 0 }]
+            }
+            ("rinci", Detail::Compact) => vec![Element::Weather { sky, night, top: temperature, bottom: condition.into(), action: 0 }],
+            _ => vec![icon()],
+        }
+    }
+
+    fn styles(&self) -> &'static [Style] {
+        STYLES
     }
 
     fn tick(&mut self, cfg: &Config) -> Option<Notice> {

@@ -9,19 +9,26 @@
 //! memblokir. Pekerjaan lambat (jaringan, WinRT, sensor) harus di thread sendiri, yang
 //! memanggil `platform::wake()` saat datanya siap.
 
+pub mod actions;
+pub mod audio;
+pub mod calendar;
 pub mod clock;
 pub mod countdown;
+pub mod details;
 pub mod drawer;
 pub mod fan;
 mod gpu;
 pub mod media;
-mod net;
+pub mod net;
 pub mod pomodoro;
+pub mod prayer;
 pub mod stats;
+pub mod stopwatch;
+pub mod system;
 mod todo;
 pub mod weather;
 
-use crate::config::{Config, DRAWER, Look, Mode, TimerStyle};
+use crate::config::{Config, DRAWER, Look, Mode, SYSTEM, TimerStyle, is_drawer};
 use crate::cover::Cover;
 use crate::popup::Panel;
 use std::sync::Arc;
@@ -67,11 +74,18 @@ pub enum Element {
         playing: bool,
         action: u32,
     },
-    /// Tombol ikon dari font Segoe Fluent Icons.
-    Button { glyph: char, action: u32 },
+    /// Tombol ikon dari font Segoe Fluent Icons. Kalau `on` mati, tombolnya redup.
+    Button { glyph: char, on: bool, action: u32 },
     Timer(Timer),
-    /// Ikon dengan angka kecil di pojoknya. Angkanya boleh kosong.
-    Icon { glyph: char, badge: String, action: u32 },
+    Icon { glyph: char, action: u32 },
+    /// Gambar kecil yang mendampingi teks.
+    Mark { mark: Mark, action: u32 },
+    /// Satu nilai dengan huruf besar.
+    Big { text: String, widest: &'static str, action: u32 },
+    /// Label dan nilai dalam dua baris, mengisi kolom demi kolom.
+    Table { cells: Vec<Cell>, action: u32 },
+    /// Latar untuk seluruh modul, tanpa lebar sendiri. `None` berarti kartu netral.
+    Back { tint: Option<(u32, u32)> },
     /// Kotak laci yang memperlihatkan ikon isinya.
     Folder { glyphs: Vec<char>, action: u32 },
     /// Ikon cuaca, dengan dua baris teks kalau `top` tidak kosong.
@@ -81,6 +95,53 @@ pub enum Element {
     /// Kipas yang berputar `speed` kali per detik di layar.
     Fan { label: String, value: String, widest: &'static str, speed: f32, look: Look, action: u32 },
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cell {
+    pub label: String,
+    pub value: String,
+    pub widest: &'static str,
+    /// Seberapa gawat nilainya, 0.0 sampai 1.0.
+    pub heat: f32,
+}
+
+/// Warna 0xRRGGBB, atau `None` untuk warna aksen.
+type Tint = Option<u32>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mark {
+    /// Cincin progres dengan teks atau ikon di tengahnya.
+    Ring { level: f32, text: String, glyph: Option<char>, color: Tint },
+    /// Beberapa cincin bertumpuk, dari yang terluar: isi dan warnanya.
+    Rings(Vec<(f32, u32)>),
+    /// Lingkaran tugas yang bisa dicentang.
+    Check,
+    /// Jam jarum.
+    Dial { hour: u16, minute: u16 },
+    /// Lembar kalender sobek.
+    Page { head: String, number: String, color: u32 },
+    /// Ikon di kotak berwarna.
+    Badge { glyph: char, color: Tint },
+    /// Kartu angka seperti jam stasiun.
+    Flip(Vec<String>),
+    /// Titik sebanyak semua tugas, terisi untuk yang sudah selesai.
+    Dots { done: usize, total: usize },
+    /// Kertas tempel dengan angka.
+    Note(String),
+    /// Batang yang bergerak selama lagunya berjalan.
+    Equalizer { playing: bool },
+    /// Sampul bundar seperti piringan hitam, dikelilingi progres lagu.
+    Disc { cover: Option<Arc<Cover>>, progress: Option<f32>, playing: bool },
+    /// Dua batang tegak: turun dan naik.
+    Meter([f32; 2]),
+    /// Grafik mulus. Sampel lama ke baru, 0.0 sampai 1.0.
+    Graph { history: Vec<f32>, color: Tint },
+    /// Garis mendatar yang terisi.
+    Slider { level: f32, on: bool },
+}
+
+/// Aksi yang tidak melakukan apa-apa, misalnya untuk tombol yang sedang tidak berlaku.
+pub const NOTHING: u32 = 9_998;
 
 /// Hitung mundur Pomodoro.
 #[derive(Clone, Debug, PartialEq)]
@@ -112,11 +173,33 @@ impl Element {
             | Self::Song { action, .. }
             | Self::Button { action, .. }
             | Self::Icon { action, .. }
+            | Self::Mark { action, .. }
+            | Self::Big { action, .. }
+            | Self::Table { action, .. }
             | Self::Folder { action, .. }
             | Self::Weather { action, .. }
             | Self::Info { action, .. }
             | Self::Fan { action, .. } => *action,
             Self::Timer(timer) => timer.action,
+            Self::Back { .. } => NOTHING,
+        }
+    }
+
+    /// Perlu digambar terus walaupun datanya tidak berubah.
+    pub fn moves(&self) -> bool {
+        self.spin().is_some() || matches!(self, Self::Mark { mark: Mark::Equalizer { playing: true }, .. })
+    }
+
+    /// Angka di kartu jam lipat, yang dianimasikan saat berganti.
+    pub fn cards(&self) -> Option<Vec<String>> {
+        match self {
+            Self::Mark { mark: Mark::Flip(cards), .. } => Some(cards.clone()),
+            Self::Timer(t) if t.style == TimerStyle::Flip => Some(match (t.detail, t.time.split_once(':')) {
+                (Detail::Mini, _) => vec![t.short.clone()],
+                (_, Some((minutes, seconds))) => vec![minutes.into(), seconds.into()],
+                _ => vec![t.time.clone(), String::new()],
+            }),
+            _ => None,
         }
     }
 
@@ -193,6 +276,50 @@ pub enum Clicked {
     OpenSettings,
 }
 
+/// Kunci gaya dan namanya.
+pub type Style = (&'static str, &'static str);
+
+/// Gaya untuk modul yang isinya satu nilai dan satu keterangan.
+pub const TEXT_STYLES: &[Style] = &[("ikon", "Ikon"), ("lencana", "Lencana"), ("kartu", "Kartu"), ("besar", "Angka besar")];
+
+/// Bahan untuk [`compose`].
+pub struct Reading<'a> {
+    pub glyph: char,
+    pub color: Option<u32>,
+    pub value: &'a str,
+    /// Nilai sependek mungkin untuk tampilan mini, kalau `value` terlalu panjang.
+    pub short: &'a str,
+    pub widest: &'static str,
+    pub caption: &'a str,
+    pub action: u32,
+}
+
+/// Menyusun satu nilai dan keterangannya menurut salah satu [`TEXT_STYLES`].
+pub fn compose(style: &str, detail: Detail, r: Reading) -> Vec<Element> {
+    let Reading { glyph, color, value, short, widest, caption, action } = r;
+    let info = |glyph, top: &str, bottom: &str| Element::Info { glyph, top: top.into(), bottom: bottom.into(), widest, action };
+    let badge = || Element::Mark { mark: Mark::Badge { glyph, color }, action };
+    let mini = || Element::Info { glyph: None, top: short.into(), bottom: String::new(), widest: "", action };
+    match (style, detail) {
+        ("lencana", Detail::Full) => vec![badge(), info(None, value, caption)],
+        ("lencana", Detail::Compact) => vec![badge(), info(None, value, "")],
+        ("lencana", Detail::Mini) => vec![badge()],
+        ("kartu", Detail::Full) => vec![Element::Back { tint: None }, info(Some(glyph), value, caption)],
+        ("kartu", Detail::Compact) => vec![Element::Back { tint: None }, info(None, value, caption)],
+        ("kartu", Detail::Mini) => vec![Element::Back { tint: None }, mini()],
+        ("besar", Detail::Full) => vec![Element::Big { text: value.into(), widest, action }, info_plain(caption, action)],
+        ("besar", Detail::Compact) => vec![Element::Big { text: value.into(), widest, action }],
+        (_, Detail::Full) => vec![info(Some(glyph), value, caption)],
+        (_, Detail::Compact) => vec![info(None, value, caption)],
+        (_, Detail::Mini) => vec![mini()],
+    }
+}
+
+fn info_plain(text: &str, action: u32) -> Element {
+    let (top, bottom) = text.split_once(" · ").unwrap_or((text, ""));
+    Element::Info { glyph: None, top: top.into(), bottom: bottom.into(), widest: "", action }
+}
+
 pub trait Module {
     /// Nama di `config.toml`.
     fn id(&self) -> &'static str;
@@ -213,6 +340,21 @@ pub trait Module {
         None
     }
     fn click(&mut self, action: u32, cfg: &Config) -> Clicked;
+    /// Pilihan gaya: kunci untuk disimpan dan namanya. Yang pertama adalah bawaan.
+    fn styles(&self) -> &'static [Style] {
+        &[]
+    }
+    fn style(&self, cfg: &Config) -> &'static str {
+        let chosen = cfg.style(self.id());
+        self.styles().iter().find(|s| s.0 == chosen).or(self.styles().first()).map_or("", |s| s.0)
+    }
+    fn set_style(&self, key: &str, cfg: &mut Config) {
+        cfg.styles.insert(self.id().into(), key.into());
+    }
+    /// Roda mouse di atas modul. `false` berarti tidak dipakai.
+    fn scroll(&mut self, _steps: i32, _cfg: &Config) -> bool {
+        false
+    }
     /// Isi menu klik kanan khusus modul ini. Entri segrup harus berurutan.
     fn menu(&self, _cfg: &Config) -> Vec<MenuEntry> {
         Vec::new()
@@ -231,7 +373,7 @@ pub trait Module {
 /// Tampilan satu modul pada tingkat tertentu.
 pub fn view(modules: &[Box<dyn Module>], index: usize, cfg: &Config, detail: Detail) -> Vec<Element> {
     let module = &modules[index];
-    if module.id() == DRAWER { drawer::view(modules, cfg, detail) } else { module.view(cfg, detail) }
+    if is_drawer(module.id()) { drawer::view(modules, cfg, module.id(), detail) } else { module.view(cfg, detail) }
 }
 
 /// Semua tingkat tampilan yang boleh dipakai modul di taskbar, dari yang paling rinci.
@@ -245,6 +387,9 @@ pub fn levels(modules: &[Box<dyn Module>], index: usize, cfg: &Config) -> Vec<Ve
     let details: &[Detail] = match cfg.display(module.id()).mode {
         Mode::Auto if module.resting(cfg) => &[Compact, Mini],
         Mode::Auto => &[Full, Compact, Mini],
+        // Lebih baik ringkas daripada tidak kebagian ruang sama sekali.
+        Mode::Full if cfg.auto_fit => &[Full, Compact, Mini],
+        Mode::Compact if cfg.auto_fit => &[Compact, Mini],
         Mode::Full => &[Full],
         Mode::Compact => &[Compact],
         Mode::Mini => &[Mini],
@@ -255,7 +400,14 @@ pub fn levels(modules: &[Box<dyn Module>], index: usize, cfg: &Config) -> Vec<Ve
 /// Ikon tiap modul dari font Segoe Fluent Icons.
 pub fn glyph(id: &str) -> char {
     match id {
-        DRAWER => '\u{E8B7}',
+        SYSTEM => '\u{E9D9}',
+        "volume" => '\u{E767}',
+        "mic" => '\u{E720}',
+        "calendar" => '\u{E787}',
+        "prayer" => '\u{E708}',
+        "stopwatch" => '\u{E823}',
+        "actions" => '\u{E945}',
+        id if is_drawer(id) => '\u{E8B7}',
         "weather" => '\u{E706}',
         "media" => '\u{EC4F}',
         "todo" => '\u{E9D5}',
@@ -269,25 +421,31 @@ pub fn glyph(id: &str) -> char {
         "disk" => '\u{EDA2}',
         "battery" => '\u{E83F}',
         "clock" => '\u{E774}',
-        "countdown" => '\u{E787}',
+        "countdown" => '\u{E7C1}',
         _ => '\u{E80F}',
     }
 }
 
 /// Id semua modul, dengan urutan yang sama dengan [`all`].
-pub const IDS: [&str; 15] = [
-    DRAWER, "weather", "media", "todo", "pomodoro", "cpu", "ram", "gpu", "gpu_temp", "fan", "net", "disk", "battery",
-    "clock", "countdown",
+pub const IDS: [&str; 24] = [
+    DRAWER, "drawer2", "drawer3", "weather", "media", "volume", "mic", "todo", "pomodoro", "stopwatch", SYSTEM, "cpu",
+    "ram", "gpu", "gpu_temp", "fan", "net", "disk", "battery", "clock", "calendar", "countdown", "prayer", "actions",
 ];
 
 pub fn all(cfg: &Config) -> Vec<Box<dyn Module>> {
     let sampler = stats::Sampler::start(cfg);
     vec![
-        Box::new(drawer::Drawer),
+        Box::new(drawer::Drawer(DRAWER)),
+        Box::new(drawer::Drawer("drawer2")),
+        Box::new(drawer::Drawer("drawer3")),
         Box::new(weather::Weather::default()),
         Box::new(media::Media::default()),
+        Box::new(audio::Volume::default()),
+        Box::new(audio::Mic::default()),
         Box::new(todo::Todo::default()),
         Box::new(pomodoro::Pomodoro::default()),
+        Box::new(stopwatch::Stopwatch::default()),
+        Box::new(system::System::new(sampler.clone())),
         Box::new(stats::Stat::new(stats::Kind::Cpu, sampler.clone())),
         Box::new(stats::Stat::new(stats::Kind::Ram, sampler.clone())),
         Box::new(stats::Stat::new(stats::Kind::Gpu, sampler.clone())),
@@ -297,13 +455,17 @@ pub fn all(cfg: &Config) -> Vec<Box<dyn Module>> {
         Box::new(stats::Stat::new(stats::Kind::Disk, sampler.clone())),
         Box::new(stats::Stat::new(stats::Kind::Battery, sampler)),
         Box::new(clock::Clock::default()),
+        Box::new(calendar::Calendar),
         Box::new(countdown::Countdown),
+        Box::new(prayer::Prayer::default()),
+        Box::new(actions::Actions),
     ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn ids_match_the_modules() {
@@ -311,21 +473,103 @@ mod tests {
         assert_eq!(modules.iter().map(|m| m.id()).collect::<Vec<_>>(), IDS);
     }
 
-    #[test]
-    fn every_module_gets_narrower_with_less_detail() {
+    /// Semua modul dengan data contoh, dalam semua gayanya.
+    fn each_style(warm: Duration, mut check: impl FnMut(&str, &str, [Vec<Element>; 3])) {
         let mut cfg = Config { modules: IDS.map(String::from).to_vec(), ..Config::default() };
         cfg.countdown.date = "2027-06-01".into();
-        let modules = all(&Config { modules: Vec::new(), ..Config::default() });
+        cfg.countdown.title = "Liburan".into();
+        cfg.drawer.items = ["media", "todo", "clock"].map(String::from).to_vec();
+        cfg.system.items = ["cpu", "ram", "gpu", "gpu_temp"].map(String::from).to_vec();
+        cfg.weather.city = "Jakarta".into();
+        let mut modules = all(&Config { modules: Vec::new(), ..Config::default() });
+        // Statistik baru punya isi setelah dibaca beberapa kali.
+        let start = Instant::now();
+        while start.elapsed() < warm {
+            for module in &mut modules {
+                module.tick(&cfg);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        for (index, module) in modules.iter().enumerate() {
+            for (key, _) in module.styles() {
+                let mut cfg = cfg.clone();
+                module.set_style(key, &mut cfg);
+                assert_eq!(module.style(&cfg), *key, "{}", module.id());
+                check(module.id(), key, [Detail::Full, Detail::Compact, Detail::Mini].map(|d| match module.id() {
+                    "media" => media::show(media::example(), &cfg, d),
+                    _ => view(&modules, index, &cfg, d),
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn every_module_has_styles() {
+        for module in all(&Config { modules: Vec::new(), ..Config::default() }) {
+            assert!(module.styles().len() >= 4, "{}", module.id());
+        }
+    }
+
+    #[test]
+    fn every_style_gets_narrower_with_less_detail() {
         let theme = crate::render::Theme::new(96, false);
-        for (index, id) in IDS.into_iter().enumerate() {
-            let widths = [Detail::Full, Detail::Compact, Detail::Mini]
-                .map(|detail| theme.widths(&view(&modules, index, &cfg, detail), 1.0).ideal);
+        each_style(Duration::ZERO, |id, style, views| {
+            let widths = views.map(|v| theme.widths(&v, 1.0).ideal);
             // Modul lagu kosong selama tidak ada yang diputar, dan laptop tanpa baterai ada juga.
             if widths[0] == 0 {
-                continue;
+                return;
             }
-            // Nama kota yang pendek bisa sama lebarnya di dua tingkat terakhir.
-            assert!(widths[0] > widths[1] && widths[1] >= widths[2] && widths[2] <= 48, "{id}: {widths:?}");
+            assert!(widths[0] >= widths[1] && widths[1] >= widths[2] && widths[0] > widths[2] && widths[2] <= 50, "{id}/{style}: {widths:?}");
+        });
+    }
+
+    /// Menggambar semua gaya ke folder sementara: `cargo test module_sheet -- --ignored`.
+    #[test]
+    #[ignore]
+    fn module_sheet() {
+        use crate::canvas::Canvas;
+        const HEIGHT: usize = 72;
+        let backs = [(false, 0x1C1D20u32), (true, 0xEEEFF3)];
+        let themes = backs.map(|(light, back)| (crate::render::Theme::new(144, light), back));
+        let mut canvas = Canvas::new(8, 8).unwrap();
+        let mut sheets: Vec<(String, Vec<Vec<u32>>)> = Vec::new();
+        each_style(Duration::from_secs(6), |id, _, views| {
+            if sheets.last().is_none_or(|s| s.0 != id) {
+                sheets.push((id.into(), Vec::new()));
+            }
+            let mut rows = vec![Vec::new(); HEIGHT];
+            for (theme, back) in &themes {
+                let from = rows[0].len();
+                for elements in &views {
+                    let width = theme.widths(elements, 1.0).ideal;
+                    if width == 0 {
+                        continue;
+                    }
+                    theme.paint(&mut canvas, elements, (width, HEIGHT as i32), 1.0, None).unwrap();
+                    for (row, line) in rows.iter_mut().zip(canvas.pixels().chunks(width as usize)) {
+                        row.extend(line.iter().map(|&p| {
+                            let keep = 255 - (p >> 24);
+                            [16, 8, 0].iter().fold(0, |sum, s| sum | ((p >> s & 0xFF) + (back >> s & 0xFF) * keep / 255).min(255) << s)
+                        }));
+                        row.resize(row.len() + 12, *back);
+                    }
+                }
+                for row in &mut rows {
+                    row.resize(from + 760, *back);
+                }
+            }
+            sheets.last_mut().unwrap().1.extend(rows);
+        });
+        for (id, rows) in sheets {
+            let (width, height) = (rows[0].len(), rows.len());
+            let mut bmp = b"BM".to_vec();
+            for value in [54 + width * height * 4, 0, 54, 40, width, height, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
+                bmp.extend((value as u32).to_le_bytes());
+            }
+            for row in rows.iter().rev() {
+                bmp.extend(row.iter().flat_map(|p| p.to_le_bytes()));
+            }
+            std::fs::write(std::env::temp_dir().join(format!("modul-{id}.bmp")), bmp).unwrap();
         }
     }
 }

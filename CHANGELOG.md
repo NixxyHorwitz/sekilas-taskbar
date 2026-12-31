@@ -2,6 +2,22 @@
 
 Versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## 2.3.0
+
+- Modul baru: gabungan statistik sistem, volume, mikrofon, kalender, stopwatch, jadwal salat, dan tombol cepat
+- Setiap modul punya beberapa gaya, dipilih dari klik kanan atau aplikasi pengaturan
+- Tampilan to-do yang baru, dengan beberapa gaya untuk Lengkap, Ringkas, dan Mini
+- Modul bisa digabung: seret ke atas modul lain, tahan sebentar, lalu lepas. Hasilnya sebuah laci
+- CPU, RAM, GPU, dan statistik lain yang digabung menampilkan pop-up detail, termasuk aplikasi terberat
+- Modul merapat sendiri saat ada ruang kosong. Bisa dimatikan lewat "Rapikan otomatis"
+- Angka pada gaya jam lipat benar-benar melipat saat berganti
+- Volume per aplikasi, dan gulir di atas modul untuk mengubah volume
+- Tombol lagu yang tidak didukung pemutarnya tampil nonaktif, dan Sekilas memberi tahu kalau pemutarnya tidak merespons
+- Pilihan pemutar saat ada beberapa yang terbuka
+- Memperbaiki aplikasi yang bisa tertutup sendiri saat menggambar teks kosong
+- Memperbaiki jam dunia yang kadang tetap kosong
+- Memperbaiki menu GPU yang terlalu tinggi di laptop dengan dua GPU
+
 ## 2.2.2
 
 - Memperbaiki notifikasi yang tidak muncul di 2.2.1, termasuk saat Pomodoro berganti fase

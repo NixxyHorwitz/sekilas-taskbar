@@ -12,6 +12,7 @@ mod http;
 mod install;
 mod layout;
 mod lineup;
+mod marks;
 mod modules;
 mod platform;
 mod popup;

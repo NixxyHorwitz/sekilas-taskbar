@@ -3,10 +3,15 @@
 //! Isinya digambar dengan kanvas yang sama dengan widget, jadi tidak perlu pustaka UI dan
 //! tidak memakan memori selama tertutup.
 
+pub mod actions;
+pub mod audio;
+pub mod calendar;
 pub mod drawer;
 mod input;
 pub mod media;
 pub mod menu;
+pub mod prayer;
+pub mod system;
 pub mod todo;
 pub mod update;
 pub mod weather;
@@ -54,6 +59,14 @@ pub trait Panel {
     fn key(&mut self, _key: Key) {}
     fn typed(&mut self, _character: char) {}
     fn scroll(&mut self, _pixels: f32) {}
+    /// Bagian ini bisa ditarik, seperti penggeser volume.
+    fn drags(&self, _action: u32) -> bool {
+        false
+    }
+    /// Ada batang lagu yang bergerak.
+    fn beats(&self) -> bool {
+        false
+    }
     /// Sedang ada gerakan yang perlu digambar terus.
     fn moving(&self) -> bool {
         false
@@ -163,6 +176,8 @@ pub struct Popup {
     canvas: Canvas,
     hits: Vec<(Area, u32)>,
     hover: Option<u32>,
+    /// Tinggi mouse saat mulai menarik penggeser.
+    held: Option<i32>,
     /// Paruh pertama karakter di luar BMP, misalnya emoji.
     surrogate: Option<u16>,
     opened: Instant,
@@ -200,6 +215,7 @@ impl Popup {
             canvas,
             hits: Vec::new(),
             hover: None,
+            held: None,
             surrogate: None,
             opened: Instant::now(),
             at: POINT::default(),
@@ -290,7 +306,29 @@ impl Popup {
     }
 
     pub fn click(&mut self, x: i32, y: i32) -> Response {
-        self.at(x, y).map_or(Response::Stay, |action| self.panel.click(action))
+        let Some(action) = self.at(x, y) else { return Response::Stay };
+        self.held = self.panel.drags(action).then_some(y);
+        self.panel.click(action)
+    }
+
+    /// Menarik penggeser. Mouse boleh naik turun selama tombolnya masih ditekan.
+    pub fn drag(&mut self, x: i32) -> Option<Response> {
+        let action = self.at(x, self.held?).filter(|a| self.panel.drags(*a))?;
+        Some(self.panel.click(action))
+    }
+
+    /// Letak semua bagian yang bisa diklik, untuk uji otomatis.
+    #[cfg(debug_assertions)]
+    pub fn hits(&self) -> &[(Area, u32)] {
+        &self.hits
+    }
+
+    pub fn let_go(&mut self) {
+        self.held = None;
+    }
+
+    pub fn beats(&self) -> bool {
+        self.panel.beats()
     }
 
     pub fn key(&mut self, key: Key) {
@@ -343,5 +381,59 @@ mod tests {
         p.hit(Area::new(0.0, 0.0, 100.0, 10.0), 3);
         let seen: Vec<_> = p.hits.iter().map(|(a, id)| (a.y, a.h, *id)).collect();
         assert_eq!(seen, [(20.0, 10.0, 2), (0.0, 10.0, 3)]);
+    }
+
+    /// Menyimpan gambar panel ke folder sementara.
+    pub fn save(panel: &mut dyn Panel, light: bool, name: &str) {
+        let theme = Theme::new(96, light);
+        let back = if light { 0xFFFBFBFD } else { 0xFF1D1E24 };
+        let size = panel.size(&theme);
+        let (w, h) = (size.0 as i32, size.1 as i32);
+        let mut canvas = Canvas::new(w, h).unwrap();
+        let frame = Area::new(0.0, 0.0, size.0, size.1);
+        canvas.fill(frame, 0.0, back);
+        let mut p = Painter { canvas: &mut canvas, theme: &theme, hover: Some(2), hits: Vec::new(), clip: None };
+        panel.paint(&mut p, frame);
+        let mut bmp = b"BM".to_vec();
+        for value in [54 + w * h * 4, 0, 54, 40, w, -h, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
+            bmp.extend(value.to_le_bytes());
+        }
+        bmp.extend(canvas.pixels().into_iter().flat_map(u32::to_le_bytes));
+        let file = format!("menu-{}-{}.bmp", if light { "terang" } else { "gelap" }, name.replace(['&', ' '], ""));
+        std::fs::write(std::env::temp_dir().join(file), bmp).unwrap();
+    }
+
+    /// Semua pop-up selain menu: `cargo test panel_sheet -- --ignored`.
+    #[test]
+    #[ignore]
+    fn panel_sheet() {
+        use crate::config::STATS;
+        use crate::modules;
+        let mut cfg = Config { modules: Vec::new(), ..Config::default() };
+        cfg.weather.city = "Jakarta".into();
+        let mut all = modules::all(&cfg);
+        cfg.modules = modules::IDS.map(String::from).to_vec();
+        cfg.system.items = STATS.map(String::from).to_vec();
+        cfg.drawer.items = ["todo", "clock", "volume", "calendar"].map(String::from).to_vec();
+        cfg.countdown.date = "2027-06-01".into();
+        for module in &mut all {
+            module.tick(&cfg);
+        }
+        let mut panels: Vec<_> = all.iter().filter_map(|m| m.popup(&cfg).map(|p| (m.id(), p))).collect();
+        let start = std::time::Instant::now();
+        while start.elapsed().as_secs() < 8 {
+            for module in &mut all {
+                module.tick(&cfg);
+            }
+            for (_, panel) in &mut panels {
+                panel.refresh(&all, &cfg);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        for (id, panel) in &mut panels {
+            for light in [false, true] {
+                save(panel.as_mut(), light, &format!("panel-{id}"));
+            }
+        }
     }
 }

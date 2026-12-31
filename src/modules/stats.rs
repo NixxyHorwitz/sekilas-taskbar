@@ -2,13 +2,18 @@
 
 use super::fan::{FanSensor, Fans};
 use super::gpu::{Gpus, Reading};
-use super::{Clicked, Detail, Element, EntryKind, MenuEntry, Module, Notice};
-use crate::config::{Config, Shape, parse_color};
+use super::details::{Details, Probe};
+use super::{Clicked, Detail, Element, EntryKind, MenuEntry, Module, Notice, Style};
+use crate::config::{Config, Look, Shape, parse_color};
+use crate::marks::SAMPLES;
 use crate::platform;
+use crate::popup::Panel;
+use crate::popup::system::SystemPanel;
 use crate::render::HISTORY;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
@@ -27,28 +32,41 @@ const DRIVE_FIXED: u32 = 3;
 #[derive(Default)]
 pub struct Snapshot {
     /// Bertambah tiap pembacaan, supaya riwayat grafik tidak mencatat sampel yang sama dua kali.
-    serial: u32,
-    cpu: Option<f32>,
-    ram: Option<f32>,
-    gpus: Vec<Reading>,
-    disk: Option<f32>,
-    battery: Option<Battery>,
+    pub serial: u32,
+    pub cpu: Option<f32>,
+    pub ram: Option<f32>,
+    pub gpus: Vec<Reading>,
+    pub disk: Option<f32>,
+    pub battery: Option<Battery>,
     /// Byte per detik, turun lalu naik.
     pub net: Option<(f64, f64)>,
     pub fans: Option<Fans>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct Battery {
-    percent: f32,
-    charging: bool,
+pub struct Battery {
+    pub percent: f32,
+    pub charging: bool,
+    /// Sisa waktu dalam detik, kalau Windows sudah bisa memperkirakannya.
+    pub left: Option<u32>,
 }
 
 /// Modul yang sumber datanya perlu dibuka. Urutannya menentukan bit di `Sampler::wanted`.
 const SOURCES: [&str; 7] = ["cpu", "gpu", "gpu_temp", "disk", "battery", "net", "fan"];
 
+/// Lama pop-up statistik dianggap masih terbuka sejak terakhir meminta rincian.
+const WATCHED_FOR: Duration = Duration::from_secs(4);
+/// Pembacaan yang disimpan untuk grafik.
+pub const TRAIL: usize = 60;
+
 pub struct Sampler {
-    pub latest: Mutex<Snapshot>,
+    pub latest: Mutex<Arc<Snapshot>>,
+    /// Pembacaan terakhir, dari yang terlama.
+    trail: Mutex<VecDeque<Arc<Snapshot>>>,
+    /// Rincian untuk pop-up. Hanya dibaca selama pop-upnya terbuka.
+    pub details: Mutex<Option<Arc<Details>>>,
+    watched: Mutex<Option<Instant>>,
+    thread: OnceLock<Thread>,
     refresh_ms: AtomicU32,
     wanted: AtomicU32,
     drive: Mutex<String>,
@@ -58,14 +76,35 @@ impl Sampler {
     pub fn start(cfg: &Config) -> Arc<Self> {
         let sampler = Arc::new(Self {
             latest: Mutex::default(),
+            trail: Mutex::default(),
+            details: Mutex::default(),
+            watched: Mutex::default(),
+            thread: OnceLock::new(),
             refresh_ms: AtomicU32::new(0),
             wanted: AtomicU32::new(0),
             drive: Mutex::default(),
         });
         sampler.configure(cfg);
         let worker = sampler.clone();
-        std::thread::spawn(move || worker.run());
+        let handle = std::thread::spawn(move || worker.run());
+        let _ = sampler.thread.set(handle.thread().clone());
         sampler
+    }
+
+    /// Dipanggil berkala oleh pop-up yang butuh rincian.
+    pub fn watch(&self) {
+        let before = self.watched.lock().unwrap().replace(Instant::now());
+        if before.is_none_or(|t| t.elapsed() > WATCHED_FOR)
+            && let Some(thread) = self.thread.get()
+        {
+            thread.unpark();
+        }
+    }
+
+    /// Nilai yang sama dari beberapa pembacaan terakhir, dari yang terlama.
+    pub fn history<T>(&self, count: usize, field: impl Fn(&Snapshot) -> Option<T>) -> Vec<T> {
+        let trail = self.trail.lock().unwrap();
+        trail.iter().skip(trail.len().saturating_sub(count)).filter_map(|s| field(s)).collect()
     }
 
     fn configure(&self, cfg: &Config) {
@@ -83,12 +122,14 @@ impl Sampler {
         let (mut cpu, mut gpus, mut fan_sensor) = (None, None, None);
         let (mut traffic, mut fans) = (None, None);
         let mut serial = 0;
+        let mut probe: Option<Probe> = None;
         loop {
             serial += 1;
             let wanted = self.wanted.load(Relaxed);
             let want = |id: &str| SOURCES.iter().zip(0..).any(|(s, bit)| *s == id && wanted >> bit & 1 == 1);
             let (want_gpu, want_temp) = (want("gpu"), want("gpu_temp"));
             let refresh = self.refresh_ms.load(Relaxed);
+            let watched = self.watched.lock().unwrap().is_some_and(|t| t.elapsed() < WATCHED_FOR);
             // Driver kipas cukup lambat menjawab, dan putarannya tidak berubah secepat itu.
             if !want("fan") {
                 fans = None;
@@ -104,7 +145,7 @@ impl Sampler {
                 },
                 ram: ram_percent(),
                 gpus: if want_gpu || want_temp {
-                    gpus.get_or_insert_with(Gpus::open).as_mut().map_or(Vec::new(), |g| g.read(want_temp))
+                    gpus.get_or_insert_with(Gpus::open).as_mut().map_or(Vec::new(), |g| g.read(want_temp || watched, watched))
                 } else {
                     Vec::new()
                 },
@@ -113,9 +154,29 @@ impl Sampler {
                 net: if want("net") { net_rate(&mut traffic) } else { None },
                 fans,
             };
-            *self.latest.lock().unwrap() = snapshot;
+            let snapshot = Arc::new(snapshot);
+            *self.latest.lock().unwrap() = snapshot.clone();
+            {
+                let mut trail = self.trail.lock().unwrap();
+                trail.push_back(snapshot);
+                if trail.len() > TRAIL {
+                    trail.pop_front();
+                }
+            }
+            let mut pause = Duration::from_millis(refresh.into());
+            if watched {
+                // Beban dihitung dari selisih, jadi pembacaan kedua disegerakan.
+                if probe.is_none() {
+                    pause = Duration::from_millis(350);
+                }
+                let read = probe.get_or_insert_with(Probe::open).read();
+                *self.details.lock().unwrap() = Some(Arc::new(read));
+                pause = pause.min(Duration::from_millis(1500));
+            } else if probe.take().is_some() {
+                *self.details.lock().unwrap() = None;
+            }
             platform::wake();
-            std::thread::sleep(Duration::from_millis(refresh.into()));
+            std::thread::park_timeout(pause);
         }
     }
 }
@@ -185,7 +246,11 @@ fn battery() -> Option<Battery> {
     let mut status = SYSTEM_POWER_STATUS::default();
     unsafe { GetSystemPowerStatus(&mut status) }.ok()?;
     (status.BatteryLifePercent <= 100)
-        .then(|| Battery { percent: status.BatteryLifePercent.into(), charging: status.ACLineStatus == 1 })
+        .then(|| Battery {
+            percent: status.BatteryLifePercent.into(),
+            charging: status.ACLineStatus == 1,
+            left: Some(status.BatteryLifeTime).filter(|&s| s != u32::MAX),
+        })
 }
 
 /// Selisih penghitung semua kartu jaringan fisik sejak pembacaan sebelumnya.
@@ -231,18 +296,26 @@ const ALERT_AFTER: Duration = Duration::from_secs(10);
 const ALERT_REARM: f32 = 5.0;
 
 // Id menu. Pilihan GPU memakai 0 (otomatis) sampai 99.
-const SHAPE: u32 = 100;
 const COLOR: u32 = 200;
 const LABEL: u32 = 400;
 const CARD: u32 = 401;
 const COPY_LOOK: u32 = 402;
+const OPEN_WINDOWS: u32 = 403;
 
-pub const SHAPES: [(Shape, &str); 5] = [
-    (Shape::Bar, "Batang tegak"),
-    (Shape::Ring, "Cincin"),
-    (Shape::Line, "Garis mendatar"),
-    (Shape::Graph, "Grafik berjalan"),
-    (Shape::Text, "Angka saja"),
+/// Bentuk indikator dan kunci gayanya di [`STYLES`], dengan urutan yang sama.
+const SHAPES: [Shape; 9] = [
+    Shape::Bar, Shape::Ring, Shape::Arc, Shape::Line, Shape::Segments, Shape::Graph, Shape::Area, Shape::Fill, Shape::Text,
+];
+pub const STYLES: &[Style] = &[
+    ("batang", "Batang tegak"),
+    ("cincin", "Cincin"),
+    ("speedometer", "Speedometer"),
+    ("garis", "Garis mendatar"),
+    ("lampu", "Lampu indikator"),
+    ("grafik", "Grafik batang"),
+    ("gelombang", "Grafik mulus"),
+    ("tangki", "Kotak terisi"),
+    ("angka", "Angka saja"),
 ];
 pub const COLORS: [(&str, &str); 9] = [
     (AUTO, "Otomatis (ikut beban)"),
@@ -259,19 +332,45 @@ pub const COLORS: [(&str, &str); 9] = [
 pub struct Stat {
     kind: Kind,
     sampler: Arc<Sampler>,
-    history: VecDeque<f32>,
     serial: u32,
     alert: Alert,
 }
 
 impl Stat {
     pub fn new(kind: Kind, sampler: Arc<Sampler>) -> Self {
-        Self { kind, sampler, history: VecDeque::new(), serial: 0, alert: Alert::default() }
+        Self { kind, sampler, serial: 0, alert: Alert::default() }
     }
 
-    /// Nilai yang ditampilkan, sudah dibulatkan supaya widget hanya digambar saat angkanya berubah.
     fn value(&self, snapshot: &Snapshot, cfg: &Config) -> Option<f32> {
-        let value = match self.kind {
+        value(self.kind, snapshot, cfg)
+    }
+}
+
+/// Satu angka statistik yang siap ditampilkan.
+pub struct Readout {
+    pub label: String,
+    pub value: Option<f32>,
+    pub unit: &'static str,
+    /// Seberapa gawat, 0.0 sampai 1.0.
+    pub heat: f32,
+}
+
+pub fn readout(kind: Kind, snapshot: &Snapshot, cfg: &Config) -> Readout {
+    let value = value(kind, snapshot, cfg);
+    let level = value.unwrap_or(0.0) / 100.0;
+    let (label, heat) = match kind {
+        // Untuk baterai, yang gawat justru saat hampir habis.
+        Kind::Battery if snapshot.battery.is_some_and(|b| b.charging) => ("Cas".into(), 0.0),
+        Kind::Battery => ("Baterai".into(), if level <= 0.15 { 1.0 } else if level <= 0.3 { 0.8 } else { 0.0 }),
+        Kind::Disk => (format!("{}:", cfg.disk.drive), level),
+        _ => (["CPU", "RAM", "GPU", "Suhu"][kind as usize].into(), level),
+    };
+    Readout { label, value, unit: if kind == Kind::GpuTemp { "°C" } else { "%" }, heat }
+}
+
+/// Nilai yang ditampilkan, sudah dibulatkan supaya widget hanya digambar saat angkanya berubah.
+fn value(kind: Kind, snapshot: &Snapshot, cfg: &Config) -> Option<f32> {
+        let value = match kind {
             Kind::Cpu => snapshot.cpu,
             Kind::Ram => snapshot.ram,
             Kind::Gpu => pick(&snapshot.gpus, &cfg.gpu, |g| Some(g.load)),
@@ -280,7 +379,6 @@ impl Stat {
             Kind::Battery => snapshot.battery.map(|b| b.percent),
         };
         value.map(f32::round)
-    }
 }
 
 #[derive(Default)]
@@ -305,11 +403,33 @@ impl Alert {
 }
 
 /// Nilai GPU pilihan pengguna, atau yang tertinggi kalau tidak ada.
-fn pick(gpus: &[Reading], wanted: &str, field: impl Fn(&Reading) -> Option<f32>) -> Option<f32> {
+pub fn pick(gpus: &[Reading], wanted: &str, field: impl Fn(&Reading) -> Option<f32>) -> Option<f32> {
     gpus.iter()
-        .find(|g| g.name == wanted)
+        .find(|g| &*g.name == wanted)
         .and_then(&field)
         .or_else(|| gpus.iter().filter_map(&field).reduce(f32::max))
+}
+
+/// Menyempitkan sebuah indikator tanpa menghilangkan ciri gayanya. Mengembalikan apakah label
+/// dan angkanya ditumpuk jadi satu kotak, dan apakah satuannya dibuang.
+pub fn shrink(look: &mut Look, detail: Detail) -> (bool, bool) {
+    let mini = detail == Detail::Mini;
+    if detail == Detail::Full {
+        return (false, false);
+    }
+    // Labelnya selalu ada supaya jelas ini indikator apa.
+    (look.label, look.card) = (true, false);
+    match look.shape {
+        Shape::Ring | Shape::Arc => (true, true),
+        Shape::Fill => (false, true),
+        Shape::Line => (true, mini),
+        Shape::Text => (mini, mini),
+        Shape::Graph | Shape::Area if !mini => {
+            look.shape = Shape::Bar;
+            (false, false)
+        }
+        _ => (mini, true),
+    }
 }
 
 impl Module for Stat {
@@ -323,33 +443,26 @@ impl Module for Stat {
 
     fn view(&self, cfg: &Config, detail: Detail) -> Vec<Element> {
         let snapshot = self.sampler.latest.lock().unwrap();
-        let value = self.value(&snapshot, cfg);
+        let Readout { label, value, unit, heat } = readout(self.kind, &snapshot, cfg);
         if self.kind == Kind::Battery && value.is_none() && snapshot.serial > 0 {
             return Vec::new();
         }
         let level = value.unwrap_or(0.0) / 100.0;
-        let (label, heat) = match self.kind {
-            // Untuk baterai, yang gawat justru saat hampir habis.
-            Kind::Battery if snapshot.battery.is_some_and(|b| b.charging) => ("Cas".into(), 0.0),
-            Kind::Battery => ("Baterai".into(), if level <= 0.15 { 1.0 } else if level <= 0.3 { 0.8 } else { 0.0 }),
-            Kind::Disk => (format!("{}:", cfg.disk.drive), level),
-            _ => (["CPU", "RAM", "GPU", "Suhu"][self.kind as usize].into(), level),
-        };
         let mut look = cfg.look(self.id());
-        if detail == Detail::Compact {
-            // Bentuk yang lebih sempit, tapi labelnya tetap ada supaya jelas ini indikator apa.
-            look.shape = if look.shape == Shape::Graph { Shape::Bar } else { Shape::Text };
-            (look.label, look.card) = (true, false);
-        }
-        let tile = detail == Detail::Mini;
-        let unit = if tile { "" } else if self.kind == Kind::GpuTemp { "°C" } else { "%" };
+        let (tile, short) = shrink(&mut look, detail);
+        let unit = if short { "" } else { unit };
+        let samples = match look.shape {
+            Shape::Graph if !tile => HISTORY,
+            Shape::Area if !tile => SAMPLES,
+            _ => 0,
+        };
         vec![Element::Gauge {
             label,
             value: value.map_or("–".into(), |v| format!("{v:.0}{unit}")),
-            widest: if tile { "100" } else { "100%" },
+            widest: if short { "100" } else { "100%" },
             level,
             heat,
-            history: if look.shape == Shape::Graph { self.history.iter().copied().collect() } else { Vec::new() },
+            history: self.sampler.history(samples, |s| self.value(s, cfg).map(|v| v / 100.0)),
             look,
             tile,
             action: 0,
@@ -378,23 +491,33 @@ impl Module for Stat {
                 self.alert = Alert::default();
             }
             self.serial = snapshot.serial;
-            if let Some(value) = value {
-                self.history.push_back(value / 100.0);
-            }
-            if self.history.len() > HISTORY {
-                self.history.pop_front();
-            }
         }
         notice
     }
 
     fn click(&mut self, _action: u32, _cfg: &Config) -> Clicked {
-        match self.kind {
-            Kind::Disk => platform::open("ms-settings:storagesense", ""),
-            Kind::Battery => platform::open("ms-settings:powersleep", ""),
-            _ => platform::open("taskmgr.exe", ""),
+        Clicked::OpenPopup
+    }
+
+    fn popup(&self, cfg: &Config) -> Option<Box<dyn Panel>> {
+        Some(Box::new(SystemPanel::new(self.sampler.clone(), Some(self.id()), cfg)))
+    }
+
+    fn styles(&self) -> &'static [Style] {
+        STYLES
+    }
+
+    fn style(&self, cfg: &Config) -> &'static str {
+        let shape = cfg.look(self.id()).shape;
+        STYLES[SHAPES.iter().position(|s| *s == shape).unwrap_or(0)].0
+    }
+
+    fn set_style(&self, key: &str, cfg: &mut Config) {
+        if let Some(at) = STYLES.iter().position(|s| s.0 == key) {
+            let mut look = cfg.look(self.id());
+            look.shape = SHAPES[at];
+            cfg.looks.insert(self.id().into(), look);
         }
-        Clicked::Done
     }
 
     fn menu(&self, cfg: &Config) -> Vec<MenuEntry> {
@@ -402,15 +525,12 @@ impl Module for Stat {
         let mut items = Vec::new();
         if matches!(self.kind, Kind::Gpu | Kind::GpuTemp) {
             let gpus = &self.sampler.latest.lock().unwrap().gpus;
-            let known = gpus.iter().any(|g| g.name == cfg.gpu);
+            let known = gpus.iter().any(|g| *g.name == *cfg.gpu);
             let group = "GPU yang dipantau";
             items.push(MenuEntry::new(group, "Tersibuk (otomatis)", 0, !known));
             for (gpu, id) in gpus.iter().zip(1..) {
-                items.push(MenuEntry::new(group, &gpu.name, id, gpu.name == cfg.gpu));
+                items.push(MenuEntry::new(group, &*gpu.name, id, *gpu.name == *cfg.gpu));
             }
-        }
-        for ((shape, name), id) in SHAPES.into_iter().zip(SHAPE..) {
-            items.push(MenuEntry::new("Gaya", name, id, look.shape == shape));
         }
         for ((color, name), id) in COLORS.into_iter().zip(COLOR..) {
             let entry = MenuEntry::new("Warna", name, id, look.color.eq_ignore_ascii_case(color));
@@ -418,7 +538,12 @@ impl Module for Stat {
         }
         items.push(MenuEntry::new("", "Tampilkan label", LABEL, look.label));
         items.push(MenuEntry::new("", "Latar kartu", CARD, look.card));
-        items.push(MenuEntry::action("", '\u{E8C8}', "Pakai gaya ini di semua indikator", COPY_LOOK));
+        items.push(MenuEntry::action("", '\u{E8C8}', "Samakan semua", COPY_LOOK));
+        items.push(match self.kind {
+            Kind::Disk => MenuEntry::action("", '\u{E8B7}', "Setelan disk", OPEN_WINDOWS),
+            Kind::Battery => MenuEntry::action("", '\u{E83F}', "Setelan daya", OPEN_WINDOWS),
+            _ => MenuEntry::action("", '\u{E9D9}', "Task Manager", OPEN_WINDOWS),
+        });
         items
     }
 
@@ -426,15 +551,19 @@ impl Module for Stat {
         let mut look = cfg.look(self.id());
         match id {
             0 => cfg.gpu = AUTO.into(),
-            1..SHAPE => {
+            1..COLOR => {
                 if let Some(gpu) = self.sampler.latest.lock().unwrap().gpus.get(id as usize - 1) {
-                    cfg.gpu = gpu.name.clone();
+                    cfg.gpu = gpu.name.to_string();
                 }
             }
-            SHAPE..COLOR => look.shape = SHAPES[(id - SHAPE) as usize].0,
             COLOR..LABEL => look.color = COLORS[(id - COLOR) as usize].0.into(),
             LABEL => look.label = !look.label,
             CARD => look.card = !look.card,
+            OPEN_WINDOWS => match self.kind {
+                Kind::Disk => platform::open("ms-settings:storagesense", ""),
+                Kind::Battery => platform::open("ms-settings:powersleep", ""),
+                _ => platform::open("taskmgr.exe", ""),
+            },
             _ => {
                 for other in LOOK_IDS {
                     cfg.looks.insert(other.into(), look.clone());
@@ -453,7 +582,7 @@ mod tests {
 
     #[test]
     fn chosen_gpu_wins_and_auto_takes_the_highest() {
-        let gpu = |name: &str, load, celsius| Reading { name: name.into(), load, celsius };
+        let gpu = |name: &str, load, celsius| Reading { name: name.into(), load, celsius, memory: None };
         let gpus = [gpu("A", 35.0, None), gpu("B", 80.0, Some(61.0))];
         assert_eq!(pick(&gpus, "A", |g| Some(g.load)), Some(35.0));
         assert_eq!(pick(&gpus, AUTO, |g| Some(g.load)), Some(80.0));

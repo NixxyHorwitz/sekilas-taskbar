@@ -5,14 +5,14 @@
 //! macet. Karena itu semua pekerjaan lambat ada di thread lain (lihat `modules`).
 
 use crate::canvas::Canvas;
-use crate::config::{Config, DRAWER, Display, ZOOM};
+use crate::config::{Config, Display, ZOOM};
 use crate::layout::{Space, Spot};
 use crate::lineup::Lineup;
 use crate::modules::{self, Clicked, Element, Module};
 use crate::popup::menu::{Command, MenuPanel};
 use crate::popup::update::UpdatePanel;
 use crate::popup::{Key, Panel, Popup, Response};
-use crate::render::{Hit, Theme, Widths};
+use crate::render::{Fold, Hit, TARGET, Theme, Widths};
 use crate::taskbar::{self, Taskbar};
 use crate::platform;
 use crate::update;
@@ -31,9 +31,12 @@ use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
-pub const MAIN_CLASS: PCWSTR = w!("SekilasMain");
-const WIDGET_CLASS: PCWSTR = w!("SekilasWidget");
-const POPUP_CLASS: PCWSTR = w!("SekilasPopup");
+/// Build uji memakai nama lain, jadi bisa berjalan tanpa mengganggu Sekilas yang terpasang.
+const TEST: bool = cfg!(debug_assertions);
+pub const MAIN_CLASS: PCWSTR = if TEST { w!("SekilasMainUji") } else { w!("SekilasMain") };
+const WIDGET_CLASS: PCWSTR = if TEST { w!("SekilasWidgetUji") } else { w!("SekilasWidget") };
+const POPUP_CLASS: PCWSTR = if TEST { w!("SekilasPopupUji") } else { w!("SekilasPopup") };
+const INSTANCE: PCWSTR = if TEST { w!("Local\\SekilasUji") } else { w!("Local\\SekilasSingleInstance") };
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TICK_MS: u32 = 500;
 /// Tema dan file konfigurasi cukup diperiksa tiap beberapa tick.
@@ -53,6 +56,14 @@ const TICK: usize = 1;
 const FRAME: usize = 2;
 const HOVER: usize = 3;
 const MOTION: usize = 4;
+const HOLD: usize = 5;
+const FOLD: usize = 6;
+/// Lama satu kartu jam lipat jatuh.
+const FOLD_TIME: Duration = Duration::from_millis(380);
+/// Lama modul ditahan di atas modul lain sebelum keduanya digabung.
+const HOLD_MS: u32 = 450;
+/// Batang lagu cukup digambar beberapa kali per detik.
+const BEAT_MS: u32 = 110;
 
 /// Jeda antar gambar animasi pop-up, yang hanya berjalan sepersekian detik.
 const MOTION_MS: u32 = 15;
@@ -100,8 +111,8 @@ struct App {
     offering: bool,
     /// Tempat ikon tray, untuk menempatkan menu umum.
     tray: RECT,
-    /// Waktu gambar animasi terakhir. Kosong berarti timernya mati.
-    frame: Option<Instant>,
+    /// Waktu gambar animasi terakhir dan jedanya. Kosong berarti timernya mati.
+    frame: Option<(Instant, u32)>,
     fullscreen: bool,
 }
 
@@ -118,6 +129,31 @@ struct Slot {
     /// Aksi yang sedang ditunjuk mouse.
     hover: Option<u32>,
     dirty: bool,
+    /// Kartu jam lipat sebelum berganti, dan kapan mulai jatuh.
+    fold: Option<(Vec<String>, Instant)>,
+}
+
+#[cfg(debug_assertions)]
+impl App {
+    fn dump(&self) {
+        use std::fmt::Write;
+        let mut text = String::new();
+        for (slot, module) in self.slots.iter().zip(&self.modules) {
+            let Some(spot) = slot.spot else { continue };
+            let level = slot.levels.len() - spot.level;
+            let _ = writeln!(text, "modul {} {} {} {} {level} {:?}", module.id(), slot.hwnd.0 as isize, spot.x, spot.width, spot.side);
+            for hit in &slot.hits {
+                let _ = writeln!(text, "tombol {} {} {} {}", module.id(), hit.action, hit.left, hit.right);
+            }
+        }
+        if let Some(popup) = &self.popup {
+            let _ = writeln!(text, "popup {} {}", self.modules.get(popup.slot).map_or("menu", |m| m.id()), popup.hwnd.0 as isize);
+            for (a, action) in popup.hits() {
+                let _ = writeln!(text, "bagian {action} {:.0} {:.0}", a.x + a.w / 2.0, a.y + a.h / 2.0);
+            }
+        }
+        let _ = std::fs::write(crate::config::data_file("uji.txt"), text);
+    }
 }
 
 impl Slot {
@@ -132,6 +168,10 @@ struct Drag {
     /// Titik di dalam widget yang dipegang mouse.
     grip: i32,
     moved: bool,
+    /// Modul yang sedang ditindih.
+    over: Option<usize>,
+    /// Modul yang menyala karena akan digabung kalau dilepas sekarang.
+    target: Option<usize>,
 }
 
 impl App {
@@ -244,9 +284,9 @@ impl App {
         let new_bar = self.bar.is_none_or(|old| old.hwnd != bar.hwnd || old.height != bar.height);
         let new_theme = !self.theme.matches(bar.dpi, self.light);
         if new_theme {
-            let turn = self.theme.turn;
+            let (turn, beat) = (self.theme.turn, self.theme.beat);
             self.theme = Theme::new(bar.dpi, self.light);
-            self.theme.turn = turn;
+            (self.theme.turn, self.theme.beat) = (turn, beat);
         }
         self.bar = Some(bar);
 
@@ -256,6 +296,16 @@ impl App {
             if new_theme || zoom != slot.zoom || levels != slot.levels {
                 slot.widths = levels.iter().map(|elements| self.theme.widths(elements, zoom)).collect();
                 let level = slot.spot.map_or(0, |s| s.level);
+                let cards = |levels: &[Vec<Element>]| levels.get(level)?.iter().find_map(Element::cards);
+                if let (Some(old), Some(new), Some(_), false) = (cards(&slot.levels), cards(&levels), slot.spot, new_theme)
+                    && old.len() == new.len()
+                    && old != new
+                    && !self.fullscreen
+                    && platform::animations()
+                {
+                    slot.fold = Some((old, Instant::now()));
+                    unsafe { SetTimer(self.main, FOLD, MOTION_MS, None) };
+                }
                 slot.dirty |= new_theme || zoom != slot.zoom || levels.get(level) != slot.levels.get(level);
                 (slot.levels, slot.zoom) = (levels, zoom);
             }
@@ -282,15 +332,33 @@ impl App {
 
     /// Menyalakan timer animasi hanya selama ada yang bergerak dan terlihat.
     fn animate(&mut self) {
-        let moving = !self.fullscreen && self.spin().is_some();
+        let pace = if self.fullscreen {
+            None
+        } else if self.spin().is_some() {
+            Some(FRAME_MS)
+        } else {
+            self.beats().then_some(BEAT_MS)
+        };
+        if pace == self.frame.map(|f| f.1) {
+            return;
+        }
         unsafe {
-            if moving && self.frame.is_none() {
-                self.frame = Some(Instant::now());
-                SetTimer(self.main, FRAME, FRAME_MS, None);
-            } else if !moving && self.frame.take().is_some() {
-                let _ = KillTimer(self.main, FRAME);
+            match pace {
+                Some(pace) => {
+                    SetTimer(self.main, FRAME, pace, None);
+                }
+                None => {
+                    let _ = KillTimer(self.main, FRAME);
+                }
             }
         }
+        self.frame = pace.map(|pace| (Instant::now(), pace));
+    }
+
+    /// Ada batang lagu yang sedang bergerak dan terlihat.
+    fn beats(&self) -> bool {
+        let shown = self.slots.iter().flat_map(Slot::elements).any(Element::moves);
+        shown || self.popup.as_ref().is_some_and(Popup::beats)
     }
 
     /// Putaran kipas yang sedang terlihat, di taskbar atau di dalam laci.
@@ -299,19 +367,36 @@ impl App {
         shown.or_else(|| self.popup.as_ref()?.spin())
     }
 
+    /// Satu gambar berikutnya untuk kartu yang sedang jatuh. Timernya mati begitu semuanya mendarat.
+    fn fold_frame(&mut self) {
+        for index in 0..self.slots.len() {
+            let slot = &mut self.slots[index];
+            let Some((_, start)) = &slot.fold else { continue };
+            if start.elapsed() >= FOLD_TIME {
+                slot.fold = None;
+            }
+            slot.dirty = true;
+            self.show(index, self.slots[index].spot);
+        }
+        if self.slots.iter().all(|s| s.fold.is_none()) {
+            let _ = unsafe { KillTimer(self.main, FOLD) };
+        }
+    }
+
     fn next_frame(&mut self) {
-        let Some(speed) = self.spin() else { return };
-        let Some(last) = &mut self.frame else { return };
+        let speed = self.spin().unwrap_or(0.0);
+        let Some((last, _)) = &mut self.frame else { return };
         let now = Instant::now();
         let elapsed = now.duration_since(std::mem::replace(last, now)).as_secs_f32().min(0.2);
         self.theme.turn = (self.theme.turn + speed * elapsed).fract();
+        self.theme.beat = (self.theme.beat + 5.0 * elapsed) % 1000.0;
         for index in 0..self.slots.len() {
-            if self.slots[index].elements().iter().any(|e| e.spin().is_some()) {
+            if self.slots[index].elements().iter().any(Element::moves) {
                 self.slots[index].dirty = true;
                 self.show(index, self.slots[index].spot);
             }
         }
-        if self.popup.as_ref().is_some_and(|p| p.spin().is_some()) {
+        if self.popup.as_ref().is_some_and(|p| p.spin().is_some() || p.beats()) {
             self.show_popup();
         }
     }
@@ -344,7 +429,14 @@ impl App {
             if slot.dirty || resized {
                 let size = (spot.width, bar.height);
                 let canvas = &mut self.canvas;
-                let Some(hits) = self.theme.paint(canvas, &slot.levels[spot.level], size, slot.zoom, slot.hover) else { return };
+                self.theme.fold = slot.fold.as_ref().map(|(old, start)| {
+                    let time = (start.elapsed().as_secs_f32() / FOLD_TIME.as_secs_f32()).min(1.0);
+                    // Seperti benda jatuh: pelan di awal, makin cepat ke bawah.
+                    Fold { old: old.clone(), progress: time.powf(1.5) }
+                });
+                let hits = self.theme.paint(canvas, &slot.levels[spot.level], size, slot.zoom, slot.hover);
+                self.theme.fold = None;
+                let Some(hits) = hits else { return };
                 let blend = BLENDFUNCTION {
                     BlendOp: AC_SRC_OVER as u8,
                     SourceConstantAlpha: 255,
@@ -538,8 +630,15 @@ impl App {
 
     fn press(&mut self, hwnd: HWND, x: i32) {
         if let Some(slot) = self.slot_of(hwnd) {
-            unsafe { SetCapture(hwnd) };
-            self.drag = Some(Drag { slot, grip: x, moved: false });
+            // Saat diuji, mouse asli pengguna tidak boleh ikut menggeser.
+            #[cfg(debug_assertions)]
+            let real = test_input::CURSOR.lock().unwrap().is_none();
+            #[cfg(not(debug_assertions))]
+            let real = true;
+            if real {
+                unsafe { SetCapture(hwnd) };
+            }
+            self.drag = Some(Drag { slot, grip: x, moved: false, over: None, target: None });
         }
     }
 
@@ -560,11 +659,44 @@ impl App {
             let end = (bar.space.right.1 - spot.width).max(0);
             let x = (spot.x + x - drag.grip).clamp(0, end);
             self.show(index, Some(Spot { x, ..spot }));
-            // Laci menyala saat modul yang digeser akan masuk ke dalamnya.
+            // Laci langsung menyala saat ditindih. Modul lain baru menyala setelah ditahan sebentar,
+            // supaya menggeser melewatinya tidak dianggap ingin menggabung.
             let spots: Vec<_> = self.slots.iter().map(|s| s.spot).collect();
-            let over = self.with_lineup(bar.space, |line| line.over_drawer(&spots, index));
-            if let Some(drawer) = self.modules.iter().position(|m| m.id() == DRAWER) {
-                self.light_up(drawer, over.map(|_| 0));
+            let (over, container) =
+                self.with_lineup(bar.space, |line| (line.under(&spots, index), line.over_container(&spots, index)));
+            let Some(drag) = &mut self.drag else { return };
+            if drag.over != over {
+                drag.over = over;
+                unsafe {
+                    if over.is_some() && container.is_none() {
+                        SetTimer(self.main, HOLD, HOLD_MS, None);
+                    } else {
+                        let _ = KillTimer(self.main, HOLD);
+                    }
+                }
+                self.aim(container);
+            }
+        }
+    }
+
+    /// Modul yang digeser sudah cukup lama ditahan di atas modul lain.
+    fn held(&mut self) {
+        let _ = unsafe { KillTimer(self.main, HOLD) };
+        if let Some(over) = self.drag.as_ref().and_then(|d| d.over) {
+            self.aim(Some(over));
+        }
+    }
+
+    /// Menyalakan modul tujuan penggabungan, dan memadamkan yang sebelumnya.
+    fn aim(&mut self, target: Option<usize>) {
+        let Some(drag) = &mut self.drag else { return };
+        let old = std::mem::replace(&mut drag.target, target);
+        if old != target {
+            if let Some(old) = old {
+                self.light_up(old, None);
+            }
+            if let Some(target) = target {
+                self.light_up(target, Some(TARGET));
             }
         }
     }
@@ -582,7 +714,15 @@ impl App {
         let Some(drag) = self.drag.take() else { return };
         let _ = unsafe { ReleaseCapture() };
         if drag.moved {
-            self.drop_module(drag.slot);
+            let _ = unsafe { KillTimer(self.main, HOLD) };
+            if let Some(target) = drag.target {
+                self.light_up(target, None);
+                self.cfg.merge(self.modules[drag.slot].id(), self.modules[target].id());
+                self.save_config();
+                self.refresh();
+            } else {
+                self.drop_module(drag.slot);
+            }
             return;
         }
         let slot = &self.slots[drag.slot];
@@ -619,6 +759,14 @@ impl App {
         self.refresh();
     }
 
+    /// Gulir biasa diteruskan ke modulnya, misalnya untuk volume.
+    fn scroll(&mut self, hwnd: HWND, steps: i32) {
+        let Some(index) = self.slot_of(hwnd) else { return };
+        if steps != 0 && self.modules[index].scroll(steps, &self.cfg) {
+            self.refresh();
+        }
+    }
+
     /// Ctrl+gulir di atas modul mengubah ukurannya.
     fn resize(&mut self, hwnd: HWND, steps: i32) {
         let Some(index) = self.slot_of(hwnd) else { return };
@@ -645,7 +793,11 @@ impl App {
             Command::Toggle(id) => self.cfg.toggle(id),
             Command::Mode(id, mode) => self.cfg.set_display(id, Display { mode, ..self.cfg.display(id) }),
             Command::Zoom(id, zoom) => self.cfg.set_display(id, Display { zoom, ..self.cfg.display(id) }),
-            Command::Drawer(id) => self.cfg.set_in_drawer(id, !self.cfg.in_drawer(id)),
+            Command::Style(index, key) => self.modules[index].set_style(key, &mut self.cfg),
+            Command::Merge(moved, target) => self.cfg.merge(moved, target),
+            Command::Split(id) => self.cfg.put(id, None),
+            Command::Dissolve(id) => self.cfg.dissolve(id),
+            Command::AutoFit => self.cfg.auto_fit = !self.cfg.auto_fit,
             Command::ResetPositions => self.cfg.positions = Config::default_positions(),
             Command::Autostart => {
                 let exe = std::env::current_exe().ok().filter(|_| !platform::autostart_enabled());
@@ -694,6 +846,8 @@ mod test_input {
     use std::sync::Mutex;
 
     pub const WM_TEST: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 11;
+    /// Menulis letak semua modul dan bagian pop-up ke `uji.txt`.
+    pub const WM_DUMP: u32 = WM_TEST + 1;
     pub static CURSOR: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 }
 
@@ -733,9 +887,16 @@ extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let notches = i32::from((wparam.0 >> 16) as i16) / WHEEL_DELTA as i32;
             with_app(|app| app.resize(hwnd, notches));
         }
+        WM_MOUSEWHEEL => {
+            let notches = i32::from((wparam.0 >> 16) as i16) / WHEEL_DELTA as i32;
+            with_app(|app| app.scroll(hwnd, notches));
+        }
         // Dikirim juga oleh `ReleaseCapture` kita sendiri, tapi saat itu `App` sedang dipinjam.
         WM_CAPTURECHANGED => {
-            with_app(|app| app.drag = None);
+            with_app(|app| {
+                app.aim(None);
+                app.drag = None;
+            });
         }
         WM_RBUTTONUP => {
             with_app(|app| app.slot_of(hwnd).map(|slot| app.open_menu(slot, Some(slot))));
@@ -764,11 +925,23 @@ extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 dwHoverTime: 0,
             };
             let _ = unsafe { TrackMouseEvent(&mut track) };
+            // Bit pertama di `wparam` berarti tombol kiri sedang ditekan.
+            let pressed = wparam.0 & 1 != 0;
             with_app(|app| {
-                if app.popup.as_mut().is_some_and(|p| p.mouse_move(x, y)) {
-                    app.show_popup();
+                let Some(popup) = &mut app.popup else { return };
+                if !pressed {
+                    popup.let_go();
+                }
+                let moved = popup.mouse_move(x, y);
+                match popup.drag(x).filter(|_| moved) {
+                    Some(response) => app.respond(response),
+                    None if moved => app.show_popup(),
+                    None => {}
                 }
             });
+        }
+        WM_LBUTTONUP => {
+            with_app(|app| app.popup.as_mut().map(Popup::let_go));
         }
         WM_MOUSELEAVE => {
             with_app(|app| {
@@ -857,6 +1030,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             with_app(|app| match wparam.0 {
                 FRAME => app.next_frame(),
                 HOVER => app.hover_timer(),
+                HOLD => app.held(),
+                FOLD => app.fold_frame(),
                 MOTION => app.popup_frame(),
                 _ => app.tick(),
             });
@@ -875,6 +1050,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         }
         #[cfg(debug_assertions)]
         test_input::WM_TEST => *test_input::CURSOR.lock().unwrap() = Some((wparam.0 as i32, lparam.0 as i32)),
+        #[cfg(debug_assertions)]
+        test_input::WM_DUMP => {
+            with_app(|app| app.dump());
+        }
         WM_CLOSE => unsafe { PostQuitMessage(0) },
         platform::WM_TRAY => {
             let event = lparam.0 as u32;
@@ -927,7 +1106,7 @@ pub fn run(just_installed: bool) -> Result<()> {
         return Ok(());
     }
     unsafe {
-        let _mutex = CreateMutexW(None, true, w!("Local\\SekilasSingleInstance"))?;
+        let _mutex = CreateMutexW(None, true, INSTANCE)?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if let Ok(running) = FindWindowW(MAIN_CLASS, None) {
                 let _ = PostMessageW(running, platform::WM_OPENED_AGAIN, WPARAM(0), LPARAM(0));

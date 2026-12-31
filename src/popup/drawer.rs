@@ -2,7 +2,7 @@
 
 use super::{Painter, Panel, Response};
 use crate::canvas::Area;
-use crate::config::{Config, DRAWER};
+use crate::config::Config;
 use crate::modules::{self, Detail, Element, Module};
 use crate::render::{Face, Theme};
 use windows::Win32::Graphics::Gdi::{DT_CENTER, DT_LEFT};
@@ -24,8 +24,9 @@ struct Tile {
     elements: Vec<Element>,
 }
 
-#[derive(Default)]
 pub struct DrawerPanel {
+    /// Laci yang mana.
+    id: &'static str,
     tiles: Vec<Tile>,
 }
 
@@ -54,6 +55,10 @@ pub fn flow(natural: &[f32], width: f32, gap: f32) -> Vec<(usize, f32, f32)> {
 }
 
 impl DrawerPanel {
+    pub fn new(id: &'static str) -> Self {
+        Self { id, tiles: Vec::new() }
+    }
+
     fn places(&self, theme: &Theme) -> Vec<(usize, f32, f32)> {
         let natural: Vec<_> = self
             .tiles
@@ -77,7 +82,7 @@ impl Panel for DrawerPanel {
     fn paint(&mut self, p: &mut Painter, frame: Area) {
         let theme = p.theme;
         let row = Area::new(frame.x + p.px(PAD + 2.0), frame.y + p.px(6.0), frame.w - p.px(2.0 * PAD), p.px(HEADER - 10.0));
-        p.text((Face::Strong, 13.0), "Laci", row, theme.ink(0xF0), DT_LEFT);
+        p.text((Face::Strong, 13.0), modules::drawer::name(self.id), row, theme.ink(0xF0), DT_LEFT);
         let button = Area { x: row.x + row.w - p.px(58.0), y: row.y + p.px(3.0), w: p.px(58.0), h: p.px(24.0) };
         let accent = p.accent();
         p.button("Atur isi", button, accent, EDIT);
@@ -107,7 +112,7 @@ impl Panel for DrawerPanel {
 
     fn click(&mut self, action: u32) -> Response {
         if action == EDIT {
-            return Response::Settings(DRAWER);
+            return Response::Settings(self.id);
         }
         match self.module_at(action) {
             Some(module) if action % TILE_STEP != TILE_STEP - 1 => Response::Press(module, action % TILE_STEP),
@@ -121,8 +126,9 @@ impl Panel for DrawerPanel {
     }
 
     fn refresh(&mut self, modules: &[Box<dyn Module>], cfg: &Config) -> bool {
-        let shown = modules::drawer::contents(modules, cfg).into_iter().map(|module| {
+        let shown = modules::drawer::contents(modules, cfg, self.id).into_iter().map(|module| {
             let mut elements = modules[module].view(cfg, Detail::Full);
+            elements.retain(|e| !matches!(e, Element::Back { .. }));
             for element in &mut elements {
                 // Kotak laci sudah menjadi latarnya.
                 match element {
@@ -138,6 +144,10 @@ impl Panel for DrawerPanel {
             && tiles.iter().zip(&self.tiles).all(|(a, b)| a.module == b.module && a.elements == b.elements);
         self.tiles = tiles;
         !same
+    }
+
+    fn beats(&self) -> bool {
+        self.tiles.iter().flat_map(|t| &t.elements).any(|e| e.moves() && e.spin().is_none())
     }
 
     fn spin(&self) -> Option<f32> {

@@ -3,11 +3,12 @@
 use super::preview::BAR;
 use super::style::{Palette, icon, text};
 use super::{App, Page};
-use crate::config::{Config, DRAWER, Position, Side};
+use crate::config::{Config, Position, Side};
 use crate::layout::{Space, Spot};
 use crate::lineup::Lineup;
 use crate::modules::{self, Element};
 use crate::render::Widths;
+use std::time::{Duration, Instant};
 use eframe::egui::{self, Align2, Color32, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 pub fn taskbar_color(light: bool) -> Color32 {
@@ -17,6 +18,9 @@ pub fn taskbar_color(light: bool) -> Color32 {
 /// Ruang kiri yang mulai lebih jauh dari ini berarti tombol Widget Windows sedang tampil.
 const WINDOWS_WIDGET: i32 = 60;
 
+/// Lama modul ditahan di atas modul lain sebelum keduanya digabung.
+const HOLD: Duration = Duration::from_millis(450);
+
 /// Satu ruang kosong di layar jendela ini.
 struct Strip {
     side: Side,
@@ -25,6 +29,14 @@ struct Strip {
     from: i32,
     /// Poin per piksel taskbar.
     scale: f32,
+}
+
+/// Tempat sebuah modul di peta, untuk yang digambar setelah modul yang sedang digeser.
+fn home_of(spots: &[Option<Spot>], strips: &[Strip], index: usize) -> Option<Rect> {
+    let spot = spots[index]?;
+    let strip = strips.iter().find(|s| s.side == spot.side)?;
+    let left = strip.rect.left() + (spot.x - strip.from) as f32 * strip.scale;
+    Some(Rect::from_min_max(pos2(left, strip.rect.top() + 4.0), pos2(left + spot.width as f32 * strip.scale, strip.rect.bottom() - 4.0)))
 }
 
 impl App {
@@ -138,8 +150,8 @@ impl App {
 
         let pointer = ui.ctx().pointer_interact_pos();
         let mut dropped = None;
-        let mut into_drawer = false;
-        let mut drawer = None;
+        let mut target = None;
+        let mut places = vec![None; spots.len()];
         for (index, spot) in spots.iter().enumerate() {
             let Some(spot) = *spot else { continue };
             let key = format!("map-{}", self.modules[index].id());
@@ -167,7 +179,14 @@ impl App {
                 let moved = Spot { side: over.side, x, ..spot };
                 let mut now = spots.clone();
                 now[index] = Some(moved);
-                into_drawer = self.with_lineup(&views, |line, _| line.over_drawer(&now, index).is_some()).unwrap_or(false);
+                let found = self.with_lineup(&views, |line, _| (line.under(&now, index), line.over_container(&now, index)));
+                let (over, container) = found.unwrap_or_default();
+                if over != self.over.map(|o| o.0) {
+                    self.over = over.map(|over| (over, Instant::now()));
+                }
+                // Laci langsung menerima, sedangkan modul lain harus ditahan sebentar.
+                target = container.or(self.over.filter(|o| o.1.elapsed() >= HOLD).map(|o| o.0));
+                ui.ctx().request_repaint_after(HOLD / 3);
                 if response.drag_stopped() {
                     dropped = Some((index, moved));
                 }
@@ -177,9 +196,7 @@ impl App {
                 ui.painter().rect_filled(at, 6.0, p.accent.gamma_multiply(if lifted { 0.3 } else { 0.14 }));
                 ui.painter().rect_stroke(at, 6.0, Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
             }
-            if self.modules[index].id() == DRAWER {
-                drawer = Some(at);
-            }
+            places[index] = Some(at);
             let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             ui.painter().image(texture.id(), at, whole, Color32::WHITE);
             let cursor = if lifted { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab };
@@ -191,16 +208,20 @@ impl App {
                 response.on_hover_text(self.modules[index].name());
             }
         }
-        if let Some(at) = drawer.filter(|_| into_drawer) {
+        if let Some(at) = target.and_then(|target: usize| places[target].or(home_of(&spots, &strips, target))) {
             ui.painter().rect_stroke(at, 6.0, Stroke::new(2.0_f32, p.accent), StrokeKind::Outside);
         }
         if let Some((index, spot)) = dropped {
-            self.drag = None;
-            let mut spots = spots.clone();
-            spots[index] = Some(spot);
-            self.drop_module(&views, &spots, index);
+            (self.drag, self.over) = (None, None);
+            if let Some(target) = target {
+                self.cfg.merge(self.modules[index].id(), self.modules[target].id());
+            } else {
+                let mut spots = spots.clone();
+                spots[index] = Some(spot);
+                self.drop_module(&views, &spots, index);
+            }
         } else if !ui.ctx().input(|i| i.pointer.any_down()) {
-            self.drag = None;
+            (self.drag, self.over) = (None, None);
         }
 
         if left.0 > WINDOWS_WIDGET {

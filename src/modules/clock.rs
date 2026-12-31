@@ -1,7 +1,8 @@
 //! Jam kota lain. Waktu musim panas mengikuti data zona waktu milik Windows.
 
-use super::{Clicked, Detail, Element, Module, Notice};
+use super::{Clicked, Detail, Element, Mark, Module, Notice, Reading, Style, compose};
 use crate::config::Config;
+use crate::platform::fixed_text;
 use crate::store::days_from_civil;
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
@@ -35,6 +36,15 @@ pub const CITIES: [(&str, &str); 24] = [
     ("Los Angeles", "Pacific Standard Time"),
 ];
 
+const STYLES: &[Style] = &[
+    ("ikon", "Ikon"),
+    ("jarum", "Jam jarum"),
+    ("lipat", "Jam lipat"),
+    ("lencana", "Lencana"),
+    ("kartu", "Kartu"),
+    ("besar", "Angka besar"),
+];
+
 #[derive(Default)]
 pub struct Clock {
     city: String,
@@ -48,7 +58,7 @@ fn find_zone(city: &str) -> Option<DYNAMIC_TIME_ZONE_INFORMATION> {
         if unsafe { EnumDynamicTimeZoneInformation(index, &mut zone) } != 0 {
             break;
         }
-        if String::from_utf16_lossy(&zone.TimeZoneKeyName).trim_end_matches('\0') == key {
+        if fixed_text(&zone.TimeZoneKeyName) == key {
             return Some(zone);
         }
     }
@@ -85,19 +95,54 @@ impl Module for Clock {
     }
 
     fn view(&self, cfg: &Config, detail: Detail) -> Vec<Element> {
-        let (top, days) = match self.zone.as_ref().and_then(time_in) {
+        let now = self.zone.as_ref().and_then(time_in);
+        let (top, days) = match now {
             Some((hour, minute, days)) => (format_time(hour, minute, cfg.clock.hour12), days),
             None => ("--:--".into(), 0),
         };
         let bottom = match days {
-            _ if detail == Detail::Mini => cfg.clock.city.chars().take(4).collect(),
+            _ if detail == Detail::Mini => cfg.clock.city.chars().take(3).collect::<String>().to_uppercase(),
             _ if detail == Detail::Compact => cfg.clock.city.clone(),
             0 => cfg.clock.city.clone(),
             days if days > 0 => format!("{} · besok", cfg.clock.city),
             _ => format!("{} · kemarin", cfg.clock.city),
         };
-        let glyph = (detail == Detail::Full).then_some('\u{E774}');
-        vec![Element::Info { glyph, top, bottom, widest: "00:00", action: 0 }]
+        let info = |top: String, bottom: String| Element::Info { glyph: None, top, bottom, widest: "", action: 0 };
+        let (hour, minute, _) = now.unwrap_or_default();
+        let dial = Element::Mark { mark: Mark::Dial { hour, minute }, action: 0 };
+        let shown = if cfg.clock.hour12 { (hour + 11) % 12 + 1 } else { hour };
+        match (self.style(cfg), detail) {
+            ("jarum", Detail::Full) => vec![dial, info(top, bottom)],
+            ("jarum", Detail::Compact) => vec![dial, info(top, String::new())],
+            ("jarum", Detail::Mini) => vec![dial],
+            ("lipat", Detail::Full | Detail::Compact) => {
+                let cards = Element::Mark { mark: Mark::Flip(vec![format!("{shown:02}"), format!("{minute:02}")]), action: 0 };
+                if detail == Detail::Compact {
+                    return vec![cards];
+                }
+                let half = if cfg.clock.hour12 { if hour < 12 { "AM" } else { "PM" } } else { "" };
+                let note = match days {
+                    0 => half.to_string(),
+                    days => [half, if days > 0 { "besok" } else { "kemarin" }].join(" ").trim().to_string(),
+                };
+                vec![cards, info(cfg.clock.city.clone(), note)]
+            }
+            // Mini: jam 12-an tanpa AM dan PM supaya tetap sempit.
+            (_, Detail::Mini) => vec![info(top.split(' ').next().unwrap_or_default().into(), bottom)],
+            (style, _) => compose(style, detail, Reading {
+                glyph: '\u{E774}',
+                color: None,
+                value: &top,
+                short: &top,
+                widest: "00:00",
+                caption: &bottom,
+                action: 0,
+            }),
+        }
+    }
+
+    fn styles(&self) -> &'static [Style] {
+        STYLES
     }
 
     fn tick(&mut self, cfg: &Config) -> Option<Notice> {
@@ -116,6 +161,12 @@ impl Module for Clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leftovers_after_the_name_are_ignored() {
+        let name: Vec<u16> = "Tokyo Standard Time\0\u{7f}\0sisa".encode_utf16().collect();
+        assert_eq!(fixed_text(&name), "Tokyo Standard Time");
+    }
 
     #[test]
     fn every_city_has_a_working_zone() {

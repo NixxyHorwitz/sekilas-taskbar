@@ -4,7 +4,7 @@
 use super::drawer::flow;
 use super::{Painter, Panel, Response};
 use crate::canvas::Area;
-use crate::config::{Config, DRAWER, Mode, ZOOM};
+use crate::config::{Config, DRAWERS, Mode, SYSTEM, ZOOM, accepts, is_drawer};
 use crate::modules::{EntryKind, MenuEntry, Module, glyph};
 use crate::render::{BRAND, Face, Theme};
 use crate::{install, platform, update};
@@ -22,6 +22,7 @@ const BUTTON: f32 = 34.0;
 const LINE: f32 = 11.0;
 /// Pilihan yang lebih banyak dari ini mendapat halaman sendiri.
 const MOST_CHOICES: usize = 9;
+const MERGE: &str = "Gabungkan dengan";
 
 /// Pilihan tingkat tampilan dan namanya.
 pub const MODES: [(Mode, &str); 4] =
@@ -34,7 +35,15 @@ pub enum Command {
     Toggle(&'static str),
     Mode(&'static str, Mode),
     Zoom(&'static str, u32),
-    Drawer(&'static str),
+    /// Pilih gaya untuk modul dengan indeks ini.
+    Style(usize, &'static str),
+    /// Gabungkan modul pertama dengan yang kedua.
+    Merge(&'static str, &'static str),
+    /// Keluarkan dari laci atau gabungannya.
+    Split(&'static str),
+    /// Kembalikan semua isinya ke taskbar.
+    Dissolve(&'static str),
+    AutoFit,
     ResetPositions,
     Autostart,
     Install,
@@ -113,9 +122,10 @@ fn module_items(entries: Vec<MenuEntry>, index: usize, page: Option<&str>) -> Ve
                 let color = |e: &MenuEntry| if let EntryKind::Color(color) = e.kind { color } else { None };
                 items.push(Item::Colors(name, group.iter().map(|e| (color(e), e.checked, act(e))).collect()));
             }
-            (name, _) if group.len() > MOST_CHOICES && page.is_none() => {
+            // Nama panjang memakan satu baris sendiri-sendiri, misalnya nama kartu grafis.
+            (name, _) if page.is_none() && (group.len() > MOST_CHOICES || group.len() > 2 && group.iter().any(|e| e.label.chars().count() > 22)) => {
                 let value = group.iter().find(|e| e.checked).map_or("Pilihan sendiri".into(), |e| e.label.clone());
-                items.push(Item::Link { glyph: '\u{E819}', label: name.into(), value, act: Act::Open(name) });
+                items.push(Item::Link { glyph: if name == "Kota" { '\u{E819}' } else { '\u{E8FD}' }, label: name.into(), value, act: Act::Open(name) });
             }
             // Di halamannya sendiri, judulnya sudah ada di atas.
             (name, _) => items.push(Item::Choice(if page.is_some() { "" } else { name }, group.iter().map(chip).collect())),
@@ -132,7 +142,9 @@ impl MenuPanel {
     fn build(&self, modules: &[Box<dyn Module>], cfg: &Config) -> Vec<Item> {
         let button = |glyph, label: &str, command| Chip { label: label.into(), glyph: Some(glyph), on: false, act: Act::Finish(command) };
         let Some(index) = self.module else {
-            let shown = modules.iter().map(|m| Chip {
+            // Laci tambahan baru ada gunanya setelah dibuat lewat penggabungan.
+            let listed = modules.iter().filter(|m| !DRAWERS[1..].contains(&m.id()) || cfg.shows(m.id()));
+            let shown = listed.map(|m| Chip {
                 label: m.name().into(),
                 glyph: Some(glyph(m.id())),
                 on: cfg.shows(m.id()),
@@ -141,6 +153,7 @@ impl MenuPanel {
             let mut items = vec![
                 Item::Grid("Modul yang tampil", shown.collect()),
                 Item::Line,
+                Item::Switch("Rapikan otomatis".into(), cfg.auto_fit, Act::Run(Command::AutoFit)),
                 Item::Switch("Jalankan saat Windows menyala".into(), platform::autostart_enabled(), Act::Run(Command::Autostart)),
                 Item::Link {
                     glyph: '\u{E777}',
@@ -166,10 +179,30 @@ impl MenuPanel {
 
         let module = &modules[index];
         let id = module.id();
+        if self.page == Some(MERGE) {
+            let partner = |m: &&Box<dyn Module>| m.id() != id && (cfg.on_bar(m.id()) || cfg.container(id) != cfg.container(m.id()) && accepts(m.id(), id) && cfg.shows(m.id()));
+            let row = |m: &Box<dyn Module>| Item::Link {
+                glyph: glyph(m.id()),
+                label: m.name().into(),
+                value: String::new(),
+                act: Act::Finish(Command::Merge(id, m.id())),
+            };
+            return modules.iter().filter(partner).map(row).collect();
+        }
         let mut items = module_items(module.menu(cfg), index, self.page);
         if self.page.is_some() {
             return items;
         }
+        let style = module.style(cfg);
+        let chips = module.styles().iter().map(|&(key, name)| Chip {
+            label: name.into(),
+            glyph: None,
+            on: key == style,
+            act: Act::Run(Command::Style(index, key)),
+        });
+        // Tombol tindakan tetap paling atas, lalu gaya, lalu pilihan lainnya.
+        let at = usize::from(matches!(items.first(), Some(Item::Buttons(_))));
+        items.insert(at, Item::Choice("Gaya", chips.collect()));
         if !items.is_empty() {
             items.push(Item::Line);
         }
@@ -189,8 +222,16 @@ impl MenuPanel {
             less: zoom((display.zoom - 5).max(*ZOOM.start())),
             more: zoom((display.zoom + 5).min(*ZOOM.end())),
         });
-        if id != DRAWER {
-            items.push(Item::Switch("Simpan di dalam laci".into(), cfg.in_drawer(id), Act::Finish(Command::Drawer(id))));
+        let link = |glyph, label: &str, act| Item::Link { glyph, label: label.into(), value: String::new(), act };
+        match cfg.container(id) {
+            Some(SYSTEM) => items.push(link('\u{E8A7}', "Keluarkan dari gabungan", Act::Finish(Command::Split(id)))),
+            Some(_) => items.push(link('\u{E8A7}', "Keluarkan dari laci", Act::Finish(Command::Split(id)))),
+            None if modules.iter().any(|m| m.id() != id && cfg.on_bar(m.id())) => items.push(link('\u{E71B}', MERGE, Act::Open(MERGE))),
+            None => {}
+        }
+        if (is_drawer(id) || id == SYSTEM) && !cfg.group(id).items.is_empty() {
+            let label = if id == SYSTEM { "Pisahkan semua" } else { "Bongkar laci" };
+            items.push(link('\u{E7A7}', label, Act::Finish(Command::Dissolve(id))));
         }
         let ends = [button('\u{E713}', "Setelan lengkap", Command::Settings(id)), button('\u{ED1A}', "Sembunyikan", Command::Toggle(id))];
         items.extend([Item::Line, Item::Buttons(ends.into())]);
@@ -448,7 +489,7 @@ impl Panel for MenuPanel {
 mod tests {
     use super::*;
     use crate::modules;
-    use crate::popup::tests::render;
+    use crate::popup::tests::{render, save};
 
     fn all_menus(cfg: &Config, mut check: impl FnMut(&str, &mut MenuPanel)) {
         let modules = modules::all(cfg);
@@ -495,31 +536,19 @@ mod tests {
         assert!(matches!(menu.items.last(), Some(Item::Buttons(_))));
     }
 
-    fn save(panel: &mut dyn Panel, light: bool, name: &str) {
-        let theme = Theme::new(96, light);
-        let back = if light { 0xFFFBFBFD } else { 0xFF1D1E24 };
-        let size = panel.size(&theme);
-        let (w, h) = (size.0 as i32, size.1 as i32);
-        let mut canvas = crate::canvas::Canvas::new(w, h).unwrap();
-        let frame = Area::new(0.0, 0.0, size.0, size.1);
-        canvas.fill(frame, 0.0, back);
-        let mut p = Painter { canvas: &mut canvas, theme: &theme, hover: Some(2), hits: Vec::new(), clip: None };
-        panel.paint(&mut p, frame);
-        let mut bmp = b"BM".to_vec();
-        for value in [54 + w * h * 4, 0, 54, 40, w, -h, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
-            bmp.extend(value.to_le_bytes());
-        }
-        bmp.extend(canvas.pixels().into_iter().flat_map(u32::to_le_bytes));
-        let file = format!("menu-{}-{}.bmp", if light { "terang" } else { "gelap" }, name.replace(['&', ' '], ""));
-        std::fs::write(std::env::temp_dir().join(file), bmp).unwrap();
-    }
-
     /// Menggambar semua menu ke folder sementara: `cargo test menu_sheet -- --ignored`.
     #[test]
     #[ignore]
     fn menu_sheet() {
         for light in [false, true] {
             all_menus(&Config::default(), |name, menu| save(menu, light, name));
+            let cfg = Config::default();
+            let modules = modules::all(&cfg);
+            let mut merge = MenuPanel::new(Some(1));
+            merge.page = Some(MERGE);
+            merge.module = modules.iter().position(|m| m.id() == "cpu");
+            merge.refresh(&modules, &cfg);
+            save(&mut merge, light, "Gabung");
             let release = update::Release::sample();
             let stages = [
                 update::Stage::Available(release.clone()),

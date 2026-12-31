@@ -2,10 +2,11 @@
 
 use crate::canvas::{Area, Canvas, OVERSAMPLE};
 use crate::config::{Look, Shape};
-use crate::modules::Element;
+use crate::marks::SAMPLES;
+use crate::modules::{Cell, Element, NOTHING};
 use crate::sky;
 use crate::cover::Cover;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell as StdCell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 use windows::Win32::Foundation::{RECT, SIZE};
@@ -27,8 +28,20 @@ pub struct Theme {
     dc: HDC,
     /// Posisi putaran kipas, 0.0 sampai 1.0.
     pub turn: f32,
+    /// Irama batang lagu, dalam radian.
+    pub beat: f32,
+    /// Kartu jam lipat yang sedang berganti di modul yang digambar.
+    pub fold: Option<Fold>,
     /// Ukuran modul yang sedang digambar, terhadap ukuran normalnya.
-    zoom: Cell<f32>,
+    zoom: StdCell<f32>,
+}
+
+/// Kartu jam lipat di tengah animasinya.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fold {
+    pub old: Vec<String>,
+    /// 0.0 baru mulai, 1.0 selesai.
+    pub progress: f32,
 }
 
 /// Lebar ideal, dan lebar terkecil yang teksnya masih terbaca.
@@ -36,6 +49,8 @@ pub struct Theme {
 pub struct Widths {
     pub ideal: i32,
     pub readable: i32,
+    /// Lebar yang masih berguna kalau ada ruang sisa.
+    pub most: i32,
 }
 
 /// Bagian widget yang bisa diklik.
@@ -56,10 +71,22 @@ const COVER_SIZE: f32 = 32.0;
 const SHORTEST_TEXT: f32 = 60.0;
 /// Kotak laci dan ikon tunggal.
 const TILE_SIZE: f32 = 32.0;
+/// Judul boleh melebar sampai sekian kali batas pilihan pengguna selama ruangnya kosong.
+const STRETCH: f32 = 1.8;
+
+/// Hijau, lalu jingga, lalu merah di puncaknya, kecuali warnanya dipilih sendiri.
+fn lamp_color(look: &Look, k: usize, lamps: usize) -> u32 {
+    match look.rgb() {
+        Some(rgb) => 0xFF00_0000 | rgb,
+        None if k + 1 == lamps => 0xFFFF5F57,
+        None if k * 7 >= lamps * 4 => 0xFFFCA03D,
+        None => 0xFF52C77A,
+    }
+}
 
 impl Theme {
     pub fn new(dpi: u32, light: bool) -> Self {
-        Self { dpi, light, fonts: RefCell::default(), dc: unsafe { CreateCompatibleDC(None) }, turn: 0.0, zoom: Cell::new(1.0) }
+        Self { dpi, light, fonts: RefCell::default(), dc: unsafe { CreateCompatibleDC(None) }, turn: 0.0, beat: 0.0, fold: None, zoom: StdCell::new(1.0) }
     }
 
     pub fn matches(&self, dpi: u32, light: bool) -> bool {
@@ -106,11 +133,15 @@ impl Theme {
     }
 
     fn load_color(&self, look: &Look, heat: f32) -> u32 {
-        match look.rgb() {
-            Some(rgb) => 0xFF00_0000 | rgb,
-            None if heat >= 0.9 => 0xFFFF5F57,
-            None if heat >= 0.7 => 0xFFFCA03D,
-            None => self.accent(),
+        look.rgb().map_or_else(|| self.heat_color(heat), |rgb| 0xFF00_0000 | rgb)
+    }
+
+    /// Biru selama aman, lalu oranye dan merah.
+    pub fn heat_color(&self, heat: f32) -> u32 {
+        match heat {
+            heat if heat >= 0.9 => 0xFFFF5F57,
+            heat if heat >= 0.7 => 0xFFFCA03D,
+            _ => self.accent(),
         }
     }
 
@@ -145,8 +176,15 @@ impl Theme {
         self.measure(Face::Strong, 12.0, top).max(self.measure(Face::Text, 11.0, bottom)) + 1.0
     }
 
+    fn column_width(&self, cells: &[Cell]) -> f32 {
+        let label = cells.iter().map(|c| self.measure(Face::Text, 11.0, &c.label)).fold(0.0, f32::max);
+        let value = cells.iter().map(|c| self.measure(Face::Strong, 11.5, c.widest).max(self.measure(Face::Strong, 11.5, &c.value)));
+        label + self.px(5.0) + value.fold(0.0, f32::max) + 1.0
+    }
+
     fn element_width(&self, element: &Element) -> i32 {
         let width = match element {
+            Element::Gauge { look, tile: true, .. } if matches!(look.shape, Shape::Ring | Shape::Arc) => self.px(2.0 * TILE_RING + 8.0),
             Element::Gauge { label, widest, tile: true, .. } => {
                 self.px(8.0) + self.measure(Face::Text, 10.0, label).max(self.measure(Face::Strong, 12.0, widest))
             }
@@ -158,7 +196,16 @@ impl Theme {
             Element::Song { cover, .. } => self.px(if cover.is_some() { 6.0 + COVER_SIZE + 3.0 } else { 4.0 }),
             Element::Button { .. } => self.px(26.0),
             Element::Timer(timer) => self.timer_width(timer),
-            Element::Icon { badge, .. } => self.px(if badge.is_empty() { 28.0 } else { 36.0 }),
+            Element::Icon { .. } => self.px(28.0),
+            Element::Mark { mark, .. } => self.mark_width(mark),
+            Element::Big { text, widest, .. } => {
+                self.px(2.0 * PAD) + self.measure(Face::Strong, BIG, text).max(self.measure(Face::Strong, BIG, widest)) + 1.0
+            }
+            Element::Table { cells, .. } => {
+                let columns: f32 = cells.chunks(2).map(|c| self.column_width(c)).sum();
+                columns + self.px(2.0 * PAD) + self.px(COLUMN_GAP) * (cells.len().div_ceil(2) as f32 - 1.0).max(0.0)
+            }
+            Element::Back { .. } => 0.0,
             Element::Folder { .. } => self.px(TILE_SIZE + 8.0),
             Element::Weather { top, .. } if top.is_empty() => self.px(28.0 + 8.0),
             Element::Weather { top, bottom, .. } => {
@@ -190,6 +237,13 @@ impl Theme {
                 let is_text = matches!(element, Element::Text { .. });
                 total.ideal += ideal;
                 total.readable += if is_text { ideal.min(self.px(SHORTEST_TEXT).round() as i32) } else { ideal };
+                total.most += match element {
+                    Element::Text { title, subtitle, max_width, .. } => {
+                        let whole = self.two_line_width(title, subtitle).min(self.px(*max_width as f32 * STRETCH));
+                        (whole + self.px(2.0 * PAD)).ceil() as i32
+                    }
+                    _ => ideal,
+                };
             }
             total
         })
@@ -234,7 +288,16 @@ impl Theme {
                 self.draw_song(canvas, whole, cover, *progress, *card);
             }
             // Bagian yang aksinya sama disorot sebagai satu tombol.
-            let mut lit = hits.iter().filter(|h| Some(h.action) == hover);
+            if let Some(Element::Back { tint }) = elements.first() {
+                let body = Area { x: whole.x + 1.0, w: whole.w - 2.0, ..whole };
+                let neutral = if self.light { 0xB4FFFFFF } else { 0x96101012 };
+                canvas.gradient(body, self.px(7.0), tint.unwrap_or((neutral, neutral)), (body.y, body.y + body.h));
+            }
+            if hover == Some(TARGET) {
+                let body = Area { x: whole.x + 1.0, w: whole.w - 2.0, ..whole };
+                canvas.fill(body, self.px(7.0), 0x662F6BFF);
+            }
+            let mut lit = hits.iter().filter(|h| Some(h.action) == hover && h.action != NOTHING);
             if let (Some(first), false) = (lit.next(), matches!(elements.first(), Some(Element::Timer(_)))) {
                 let right = lit.next_back().unwrap_or(first).right;
                 let area = Area { x: first.left as f32, w: (right - first.left) as f32, ..whole };
@@ -252,7 +315,7 @@ impl Theme {
         let middle = a.y + a.h / 2.0;
         match element {
             Element::Gauge { label, value, level, heat, look, tile: true, .. } => {
-                self.draw_tile(canvas, a, (label, value), *level, self.load_color(look, *heat));
+                self.draw_tile(canvas, a, (label, value), *level, self.load_color(look, *heat), look);
             }
             Element::Gauge { label, value, level, heat, history, look, .. } => {
                 self.draw_gauge(canvas, a, label, value, (*level, *heat), history, look);
@@ -271,22 +334,19 @@ impl Theme {
                     canvas.text(self.font(Face::Icon, 13.0), "\u{E769}", square, 0xFFFFFFFF, DT_CENTER);
                 }
             }
-            Element::Button { glyph, .. } => {
+            Element::Button { glyph, on, .. } => {
                 let font = self.font(Face::Icon, 12.0);
-                canvas.text(font, &glyph.to_string(), a, self.ink(0xFF), DT_CENTER);
+                canvas.text(font, &glyph.to_string(), a, self.ink(if *on { 0xFF } else { 0x50 }), DT_CENTER);
             }
+            Element::Mark { mark, .. } => self.draw_mark(canvas, a, mark, hover),
+            Element::Big { text, .. } => {
+                canvas.text(self.font(Face::Strong, BIG), text, a, self.ink(0xFF), DT_CENTER);
+            }
+            Element::Table { cells, .. } => self.draw_table(canvas, a, cells),
+            Element::Back { .. } => {}
             Element::Timer(timer) => self.draw_timer(canvas, timer, a, hover),
-            Element::Icon { glyph, badge, .. } => {
-                let icon = Area { w: self.px(28.0), ..a };
-                canvas.text(self.font(Face::Icon, 17.0), &glyph.to_string(), icon, self.ink(0xE8), DT_CENTER);
-                if !badge.is_empty() {
-                    let radius = self.px(7.5);
-                    let width = (self.measure(Face::Strong, 10.0, badge) + self.px(7.0)).max(2.0 * radius);
-                    let spot = Area::new(a.x + a.w - width - self.px(3.0), middle - self.px(15.0), width, 2.0 * radius);
-                    canvas.fill(spot, radius, self.accent());
-                    let ink = if self.light { 0xFFFFFFFF } else { 0xFF10222E };
-                    canvas.text(self.font(Face::Strong, 10.0), badge, spot, ink, DT_CENTER);
-                }
+            Element::Icon { glyph, .. } => {
+                canvas.text(self.font(Face::Icon, 17.0), &glyph.to_string(), a, self.ink(0xE8), DT_CENTER);
             }
             Element::Folder { glyphs, .. } => self.draw_folder(canvas, a, glyphs),
             Element::Weather { sky, night, top, bottom, .. } => {
@@ -357,14 +417,68 @@ impl Theme {
     }
 
     /// Label, angka, dan garis tipis sebagai pengganti bentuk indikator yang lebih lebar.
-    fn draw_tile(&self, canvas: &mut Canvas, a: Area, (label, value): (&str, &str), level: f32, color: u32) {
+    fn draw_tile(&self, canvas: &mut Canvas, a: Area, (label, value): (&str, &str), level: f32, color: u32, look: &Look) {
         let middle = a.y + a.h / 2.0;
+        if matches!(look.shape, Shape::Ring | Shape::Arc) {
+            let radius = self.px(TILE_RING);
+            let centre = (a.x + a.w / 2.0, middle);
+            self.draw_dial(canvas, centre, radius, look.shape, level.clamp(0.0, 1.0), color);
+            let row = |from: f32, height: f32| Area { y: middle + self.px(from), h: self.px(height), ..Area::circle(centre.0, middle, radius) };
+            canvas.text(self.font(Face::Text, 7.0), label, row(-11.5, 10.0), self.ink(0xC0), DT_CENTER);
+            canvas.text(self.font(Face::Strong, 11.0), value, row(-3.5, 14.0), self.ink(0xFF), DT_CENTER);
+            return;
+        }
         let row = |from: f32, height: f32| Area { y: middle + self.px(from), h: self.px(height), ..a };
         canvas.text(self.font(Face::Text, 10.0), label, row(-17.0, 13.0), self.ink(0xB4), DT_CENTER);
         canvas.text(self.font(Face::Strong, 12.0), value, row(-5.0, 16.0), self.ink(0xFF), DT_CENTER);
         let line = Area::new(a.x + self.px(4.0), middle + self.px(12.5), a.w - self.px(8.0), self.px(2.5));
-        canvas.fill(line, line.h, self.ink(0x30));
-        canvas.fill(Area { w: line.w * level.clamp(0.0, 1.0), ..line }, line.h, color);
+        match look.shape {
+            Shape::Text => {}
+            Shape::Segments => {
+                const LAMPS: usize = 5;
+                let step = (line.w + self.px(1.5)) / LAMPS as f32;
+                let lit = (level * LAMPS as f32).ceil() as usize;
+                for k in 0..LAMPS {
+                    let lamp = Area { x: line.x + step * k as f32, w: step - self.px(1.5), ..line };
+                    canvas.fill(lamp, 1.0, if k < lit { lamp_color(look, k, LAMPS) } else { self.ink(0x30) });
+                }
+            }
+            _ => {
+                canvas.fill(line, line.h, self.ink(0x30));
+                canvas.fill(Area { w: line.w * level.clamp(0.0, 1.0), ..line }, line.h, color);
+            }
+        }
+    }
+
+    /// Cincin penuh, atau busur yang terbuka di bawah seperti speedometer.
+    fn draw_dial(&self, canvas: &mut Canvas, centre: (f32, f32), radius: f32, shape: Shape, level: f32, color: u32) {
+        const SWEEP: f32 = 0.72;
+        let track = self.ink(0x30);
+        if shape == Shape::Ring {
+            canvas.ring(centre, radius, self.px(3.0), 1.0, track);
+            canvas.ring(centre, radius, self.px(3.0), level, color);
+        } else {
+            let centre = (centre.0, centre.1 + self.px(1.5));
+            canvas.arc(centre, radius, self.px(3.5), -SWEEP / 2.0, SWEEP, track);
+            canvas.arc(centre, radius, self.px(3.5), -SWEEP / 2.0, SWEEP * level, color);
+        }
+    }
+
+    fn draw_table(&self, canvas: &mut Canvas, a: Area, cells: &[Cell]) {
+        let (label, strong) = (self.font(Face::Text, 11.0), self.font(Face::Strong, 11.5));
+        let (middle, line) = (a.y + a.h / 2.0, self.px(16.0));
+        let mut x = a.x + self.px(PAD);
+        for column in cells.chunks(2) {
+            let width = self.column_width(column);
+            let top = if column.len() == 1 { middle - line / 2.0 } else { middle - line };
+            for (cell, k) in column.iter().zip(0..) {
+                let row = Area::new(x, top + line * k as f32, width, line);
+                canvas.text(label, &cell.label, row, self.ink(0xA8), DT_LEFT);
+                let ink = if cell.heat >= 0.7 { self.heat_color(cell.heat) } else { self.ink(0xFF) };
+                canvas.text(strong, &cell.value, row, ink, DT_RIGHT);
+            }
+            x += width + self.px(COLUMN_GAP);
+        }
     }
 
     /// Kotak berisi sampai empat ikon, seperti folder aplikasi di ponsel.
@@ -425,13 +539,15 @@ impl Theme {
         let text = label_width.max(self.measure(Face::Strong, value_size(look), widest));
         let body = match look.shape {
             Shape::Bar => self.px(9.0) + text,
-            Shape::Ring if look.label => self.px(30.0 + 6.0) + label_width,
-            Shape::Ring => self.px(30.0),
+            Shape::Ring | Shape::Arc if look.label => self.px(30.0 + 6.0) + label_width,
+            Shape::Ring | Shape::Arc => self.px(30.0),
+            Shape::Segments => self.px(15.0) + text,
+            Shape::Fill => text.max(self.px(26.0)) + self.px(10.0),
             Shape::Line => {
                 let gap = if look.label { self.px(6.0) } else { 0.0 };
                 (label_width + gap + self.measure(Face::Strong, 12.0, widest)).max(self.px(40.0))
             }
-            Shape::Graph => self.px(50.0) + text,
+            Shape::Graph | Shape::Area => self.px(50.0) + text,
             Shape::Text => text,
         };
         body + self.px(2.0 * gauge_pad(look))
@@ -467,11 +583,10 @@ impl Theme {
                 canvas.fill(Area { y: bar.y + height - filled, h: filled, ..bar }, width / 2.0, color);
                 stacked(canvas, left + self.px(9.0));
             }
-            Shape::Ring => {
+            Shape::Ring | Shape::Arc => {
                 let radius = self.px(15.0);
                 let centre = (left + radius, middle);
-                canvas.ring(centre, radius, self.px(3.0), 1.0, track);
-                canvas.ring(centre, radius, self.px(3.0), level, color);
+                self.draw_dial(canvas, centre, radius, look.shape, level, color);
                 let number = value.trim_end_matches(['%', 'C', '°']);
                 let inside = Area::circle(centre.0, centre.1, radius);
                 canvas.text(self.font(Face::Strong, 10.0), number, inside, self.ink(0xFF), DT_CENTER);
@@ -504,6 +619,34 @@ impl Theme {
                 }
                 stacked(canvas, left + self.px(50.0));
             }
+            Shape::Area => {
+                let (width, height) = (self.px(44.0), self.px(28.0));
+                self.curve(canvas, Area::new(left, middle - height / 2.0, width, height), history, SAMPLES, color);
+                stacked(canvas, left + self.px(50.0));
+            }
+            Shape::Segments => {
+                const LAMPS: usize = 7;
+                let (step, height) = (self.px(4.0), self.px(2.8));
+                let lit = (level * LAMPS as f32).ceil() as usize;
+                for k in 0..LAMPS {
+                    let y = middle + self.px(14.0) - step * (k + 1) as f32 + (step - height) / 2.0;
+                    let ink = if k < lit { lamp_color(look, k, LAMPS) } else { track };
+                    canvas.fill(Area::new(left, y, self.px(9.0), height), 1.0, ink);
+                }
+                stacked(canvas, left + self.px(15.0));
+            }
+            Shape::Fill => {
+                let frame = Area::new(left, middle - self.px(16.0), right - left, self.px(32.0));
+                canvas.fill(frame, self.px(7.0), self.ink(0x18));
+                canvas.fill_from(frame, self.px(7.0), color & 0x00FF_FFFF | 0x8000_0000, frame.y + frame.h * (1.0 - level));
+                if look.label {
+                    let row = |y: f32| Area { y, h: self.px(14.5), ..frame };
+                    canvas.text(self.font(Face::Text, 10.0), label, row(frame.y + self.px(1.5)), self.ink(0xC8), DT_CENTER);
+                    canvas.text(self.font(Face::Strong, 12.0), value, row(frame.y + self.px(14.5)), self.ink(0xFF), DT_CENTER);
+                } else {
+                    canvas.text(self.font(Face::Strong, 13.0), value, frame, self.ink(0xFF), DT_CENTER);
+                }
+            }
             Shape::Text => stacked(canvas, left),
         }
     }
@@ -522,6 +665,14 @@ impl Drop for Theme {
 
 /// Jumlah sampel yang muat di grafik.
 pub const HISTORY: usize = 22;
+/// Jari-jari cincin yang memuat label dan angkanya sekaligus.
+const TILE_RING: f32 = 17.0;
+/// Pengganti aksi yang ditunjuk mouse: seluruh modul menyala karena akan digabung.
+pub const TARGET: u32 = u32::MAX;
+/// Huruf untuk nilai yang berdiri sendiri.
+const BIG: f32 = 18.0;
+/// Jarak antar kolom tabel.
+const COLUMN_GAP: f32 = 10.0;
 
 fn value_size(look: &Look) -> f32 {
     if look.label { 12.0 } else { 15.0 }
@@ -543,14 +694,16 @@ mod tests {
         let title = "Judul lagu yang sangat panjang sekali".to_string();
         vec![
             Element::Text { title, subtitle: String::new(), max_width: 150, action: 0 },
-            Element::Button { glyph: 'x', action: 1 },
+            Element::Button { glyph: 'x', on: true, action: 1 },
         ]
     }
 
     #[test]
     fn text_takes_up_the_difference_in_width() {
         let (theme, mut canvas) = (Theme::new(96, false), Canvas::new(8, 8).unwrap());
-        assert_eq!(theme.widths(&song(), 1.0), Widths { ideal: 162 + 26, readable: 60 + 26 });
+        let most = theme.widths(&song(), 1.0).most;
+        assert!((189..=162 + 26 + 120).contains(&most), "{most}");
+        assert_eq!(theme.widths(&song(), 1.0), Widths { ideal: 162 + 26, readable: 60 + 26, most });
         for width in [86, 188, 300] {
             let hits = theme.paint(&mut canvas, &song(), (width, 48), 1.0, Some(1)).unwrap();
             assert_eq!(hits.iter().map(|h| (h.left, h.right)).collect::<Vec<_>>(), [(0, width - 26), (width - 26, width)]);
@@ -569,11 +722,11 @@ mod tests {
     #[test]
     fn every_gauge_shape_has_room_for_its_text() {
         let theme = Theme::new(144, false);
-        for shape in [Shape::Bar, Shape::Ring, Shape::Line, Shape::Graph, Shape::Text] {
+        for shape in [Shape::Bar, Shape::Ring, Shape::Line, Shape::Graph, Shape::Text, Shape::Area, Shape::Arc, Shape::Segments, Shape::Fill] {
             for label in [true, false] {
                 let look = Look::new(shape, "auto", label, false);
                 let width = theme.gauge_width("CPU", "100%", &look);
-                let text = if shape == Shape::Ring { 0.0 } else { theme.measure(Face::Strong, value_size(&look), "100%") };
+                let text = if matches!(shape, Shape::Ring | Shape::Arc) { 0.0 } else { theme.measure(Face::Strong, value_size(&look), "100%") };
                 assert!(width >= text + theme.px(2.0 * PAD) - 1.0 || shape == Shape::Line, "{look:?}");
                 assert!(width < theme.px(150.0), "{look:?}");
             }

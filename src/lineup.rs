@@ -1,8 +1,8 @@
 //! Menghubungkan setelan letak dengan hitungan di [`layout`]. Dipakai oleh taskbar asli
 //! dan oleh peta taskbar di jendela pengaturan, supaya keduanya selalu sepakat.
 
-use crate::config::{Config, DRAWER, Position, Side};
-use crate::layout::{self, Item, Space, Spot};
+use crate::config::{Config, Mode, Position, Side, accepts};
+use crate::layout::{self, Item, Rules, Space, Spot};
 use crate::modules::stats::GAUGES;
 use crate::render::Widths;
 
@@ -29,7 +29,8 @@ impl Lineup<'_> {
         order.extend((0..self.ids.len()).filter(|&i| !cfg.shows(self.ids[i])));
         let items = order.iter().map(|&i| {
             let place = cfg.positions.get(self.ids[i]).map(|p| Position { offset: self.px(p.offset), ..*p });
-            Item { levels: self.widths[i].clone(), place, twin: GAUGES.contains(&self.ids[i]) }
+            let pinned = cfg.display(self.ids[i]).mode != Mode::Auto;
+            Item { levels: self.widths[i].clone(), place, twin: GAUGES.contains(&self.ids[i]), pinned }
         });
         let items = items.collect();
         (order, items)
@@ -39,28 +40,30 @@ impl Lineup<'_> {
     pub fn arrange(&self, cfg: &Config) -> Vec<Option<Spot>> {
         let (order, items) = self.items(cfg);
         let mut spots = vec![None; self.ids.len()];
-        for (&i, spot) in order.iter().zip(layout::arrange(&items, self.space, self.px(cfg.gap))) {
+        let rules = Rules { gap: self.px(cfg.gap), fit: cfg.auto_fit };
+        for (&i, spot) in order.iter().zip(layout::arrange(&items, self.space, rules)) {
             spots[i] = spot;
         }
         spots
     }
 
-    /// Laci yang sedang ditindih modul yang digeser.
-    pub fn over_drawer(&self, spots: &[Option<Spot>], index: usize) -> Option<usize> {
-        let drawer = self.ids.iter().position(|&id| id == DRAWER).filter(|&d| d != index)?;
-        let (moved, target) = (spots[index]?, spots[drawer]?);
+    /// Modul yang sedang ditindih titik tengah modul yang digeser.
+    pub fn under(&self, spots: &[Option<Spot>], index: usize) -> Option<usize> {
+        let moved = spots[index]?;
         let centre = moved.x + moved.width / 2;
-        (target.x..target.x + target.width).contains(&centre).then_some(drawer)
+        let covers = |spot: &Spot| (spot.x..spot.x + spot.width).contains(&centre);
+        (0..self.ids.len()).find(|&i| i != index && spots[i].as_ref().is_some_and(covers))
     }
 
-    /// Menyimpan letak baru modul yang digeser, atau memasukkannya ke laci. Modul lain dikunci
-    /// di tempat yang sedang terlihat, kecuali tetangga yang terdorong olehnya.
+    /// Laci atau gabungan statistik di bawah modul yang digeser, kalau mau menerimanya.
+    pub fn over_container(&self, spots: &[Option<Spot>], index: usize) -> Option<usize> {
+        self.under(spots, index).filter(|&i| accepts(self.ids[i], self.ids[index]))
+    }
+
+    /// Menyimpan letak baru modul yang digeser. Modul lain dikunci di tempat yang sedang
+    /// terlihat, kecuali tetangga yang terdorong olehnya.
     pub fn drop_at(&self, cfg: &mut Config, spots: &[Option<Spot>], index: usize) {
         let Some(dropped) = spots[index] else { return };
-        if self.over_drawer(spots, index).is_some() {
-            cfg.set_in_drawer(self.ids[index], true);
-            return;
-        }
         let target = layout::nearest_side(self.space, dropped.x, dropped.width);
         let (order, items) = self.items(cfg);
         let mut saved = Vec::new();
@@ -86,13 +89,14 @@ impl Lineup<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DRAWER;
 
     fn wide(n: i32) -> Vec<Widths> {
-        vec![Widths { ideal: n, readable: n }]
+        vec![Widths { ideal: n, readable: n, most: n }]
     }
 
     fn config(ids: &[&str]) -> Config {
-        Config { modules: ids.iter().map(|id| id.to_string()).collect(), positions: Default::default(), ..Config::default() }
+        Config { modules: ids.iter().map(|id| id.to_string()).collect(), positions: Default::default(), auto_fit: false, ..Config::default() }
     }
 
     #[test]
@@ -127,15 +131,17 @@ mod tests {
     }
 
     #[test]
-    fn dropping_on_the_drawer_puts_the_module_inside() {
+    fn only_containers_take_a_module_at_once() {
         let ids = [DRAWER, "cpu", "ram"];
         let mut cfg = config(&ids);
         let widths = [wide(40), wide(50), wide(50)];
         let line = Lineup { ids: &ids, widths: &widths, space: Space { left: (0, 100), right: (500, 1000) }, scale: 1.0 };
         let mut spots = line.arrange(&cfg);
         spots[2].as_mut().unwrap().x = spots[0].unwrap().x;
+        assert_eq!(line.over_container(&spots, 2), Some(0));
+        spots[2].as_mut().unwrap().x = spots[1].unwrap().x;
+        assert_eq!((line.under(&spots, 2), line.over_container(&spots, 2)), (Some(1), None));
         line.drop_at(&mut cfg, &spots, 2);
-        assert!(cfg.in_drawer("ram") && cfg.on_bar("cpu"));
-        assert!(cfg.positions.is_empty());
+        assert!(cfg.on_bar("ram"));
     }
 }

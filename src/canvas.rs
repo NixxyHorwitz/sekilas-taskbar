@@ -32,6 +32,21 @@ impl Area {
     }
 }
 
+/// Menggelapkan piksel premultiplied tanpa mengubah alphanya.
+fn dim(pixel: u32, light: f32) -> u32 {
+    let part = |shift: u32| (((pixel >> shift & 0xFF) as f32 * light).round() as u32) << shift;
+    pixel & 0xFF00_0000 | part(16) | part(8) | part(0)
+}
+
+/// Campuran dua baris bersebelahan, lalu ditumpuk di atas `below` sebesar `cover`.
+fn mix_pixels(first: u32, next: u32, part: f32, cover: f32, below: u32) -> u32 {
+    let channel = |shift: u32| {
+        let [a, b, c] = [first, next, below].map(|p| (p >> shift & 0xFF) as f32);
+        (((a + (b - a) * part) * cover + c * (1.0 - cover)).round() as u32) << shift
+    };
+    channel(24) | channel(16) | channel(8) | channel(0)
+}
+
 /// Satu permukaan gambar 32-bit dengan alpha premultiplied.
 struct Surface {
     dc: HDC,
@@ -212,6 +227,57 @@ impl Canvas {
         }
     }
 
+    /// Kartu jam lipat di tengah pergantian angkanya. Paruh atas kartu lama jatuh ke depan sampai
+    /// rebah di engselnya, lalu paruh bawah kartu baru mendarat menutupi yang lama.
+    pub fn flap(&mut self, a: Area, progress: f32, old: impl FnOnce(&mut Self), new: impl FnOnce(&mut Self)) {
+        let (left, right) = ((a.x.floor() as i32).max(0), ((a.x + a.w).ceil() as i32).min(self.width));
+        let (top, bottom) = ((a.y.floor() as i32).max(0), ((a.y + a.h).ceil() as i32).min(self.height));
+        if left >= right || top >= bottom {
+            return;
+        }
+        let columns = left as usize..right as usize;
+        let copy = |canvas: &mut Self| -> Vec<Vec<u32>> { (top..bottom).map(|y| canvas.row(y)[columns.clone()].to_vec()).collect() };
+        let base = copy(self);
+        old(self);
+        let before = copy(self);
+        for (y, row) in (top..bottom).zip(&base) {
+            self.row(y)[columns.clone()].copy_from_slice(row);
+        }
+        new(self);
+        let after = copy(self);
+
+        let hinge = a.y + a.h / 2.0;
+        // Tegak lurus dengan layar berarti lebarnya nol.
+        let open = (progress.clamp(0.0, 1.0) * std::f32::consts::PI).cos();
+        let falling = open > 0.0;
+        let open = open.abs();
+        let flap = if falling { &before } else { &after };
+        for (k, y) in (top..bottom).enumerate() {
+            let from_hinge = y as f32 + 0.5 - hinge;
+            let above = from_hinge < 0.0;
+            let still = if above { &after[k] } else { &before[k] };
+            // Baris kartu yang jatuh di baris ini, setelah dipipihkan ke arah engsel.
+            let reach = a.h / 2.0 * open - from_hinge.abs();
+            let line = (above == falling && reach > 0.0)
+                .then(|| hinge + from_hinge / open - 0.5 - top as f32)
+                .map(|at| at.clamp(0.0, flap.len() as f32 - 1.0));
+            // Makin tegak kartunya, makin gelap mukanya. Bayangannya jatuh ke kartu di baliknya saja.
+            let shade = if falling { 0.68 + 0.32 * open } else { 0.8 + 0.2 * open };
+            let shadow = if above == falling { 0.88 + 0.12 * (1.0 - open) } else { 1.0 };
+            let row = &mut self.row(y)[columns.clone()];
+            for (x, pixel) in row.iter_mut().enumerate() {
+                *pixel = match line {
+                    Some(at) => {
+                        let (first, part) = (at as usize, at.fract());
+                        let next = (first + 1).min(flap.len() - 1);
+                        mix_pixels(dim(flap[first][x], shade), dim(flap[next][x], shade), part, reach.min(1.0), still[x])
+                    }
+                    None => dim(still[x], shadow),
+                };
+            }
+        }
+    }
+
     /// Gambar persegi dengan sudut membulat.
     pub fn picture(&mut self, a: Area, radius: f32, picture: &Picture) {
         let side = picture.side as usize;
@@ -274,6 +340,29 @@ impl Canvas {
         });
     }
 
+    /// Seperti `fill`, tapi hanya dari koordinat y tertentu ke bawah.
+    pub fn fill_from(&mut self, a: Area, radius: f32, color: u32, top: f32) {
+        self.shade(a, |x, y| (color, rounded(a, radius, x, y) * (y - top + 0.5).clamp(0.0, 1.0)));
+    }
+
+    /// Busur dengan ujung bulat. `from` dan `sweep` dalam putaran, dihitung dari jam 12.
+    pub fn arc(&mut self, (cx, cy): (f32, f32), radius: f32, thickness: f32, from: f32, sweep: f32, color: u32) {
+        let tau = std::f32::consts::TAU;
+        let middle = radius - thickness / 2.0;
+        let tip = |turn: f32| (cx + (turn * tau).sin() * middle, cy - (turn * tau).cos() * middle);
+        let (start, end) = (tip(from), tip(from + sweep));
+        self.shade(Area::circle(cx, cy, radius + 1.0), |x, y| {
+            let (dx, dy) = (x - cx, y - cy);
+            let along = (dx.atan2(-dy) / tau - from).rem_euclid(1.0);
+            let far = if along <= sweep {
+                (dx.hypot(dy) - middle).abs()
+            } else {
+                (x - start.0).hypot(y - start.1).min((x - end.0).hypot(y - end.1))
+            };
+            (color, 0.5 + thickness / 2.0 - far)
+        });
+    }
+
     /// Busur searah jarum jam dari posisi jam 12.
     pub fn ring(&mut self, (cx, cy): (f32, f32), radius: f32, thickness: f32, fraction: f32, color: u32) {
         let end = fraction.clamp(0.0, 1.0) * std::f32::consts::TAU;
@@ -302,7 +391,8 @@ impl Canvas {
         let (width, height) = (area.right - area.left, area.bottom - area.top);
         let (left, right) = (area.left.max(0), area.right.min(self.width));
         let (top, bottom) = (area.top.max(self.clip.0), area.bottom.min(self.clip.1));
-        if left >= right || top >= bottom {
+        // DrawTextW bisa membaca memori liar kalau teksnya kosong.
+        if left >= right || top >= bottom || text.is_empty() {
             return;
         }
         let (wide, tall) = (width * OVERSAMPLE, height * OVERSAMPLE);

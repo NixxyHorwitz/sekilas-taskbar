@@ -6,6 +6,7 @@
 //! Suhunya berlaku untuk semua merek, tanpa memuat driver NVIDIA ke dalam proses ini.
 
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::time::Instant;
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
@@ -15,6 +16,7 @@ use windows::Win32::System::LibraryLoader::{
 use windows::core::{s, w};
 
 const STATISTICS_ADAPTER: i32 = 0;
+const STATISTICS_SEGMENT: i32 = 3;
 const STATISTICS_NODE: i32 = 5;
 const INFO_ADAPTER_PERF_DATA: i32 = 62;
 
@@ -73,7 +75,8 @@ pub struct Gpus {
 }
 
 struct Adapter {
-    name: String,
+    name: Arc<str>,
+    segments: u32,
     luid: LUID,
     handle: u32,
     engines: Vec<Engine>,
@@ -105,9 +108,11 @@ impl Engine {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reading {
-    pub name: String,
+    pub name: Arc<str>,
     pub load: f32,
     pub celsius: Option<f32>,
+    /// Memori khusus GPU, dalam byte: terpakai dan totalnya.
+    pub memory: Option<(u64, u64)>,
 }
 
 impl Gpus {
@@ -126,10 +131,10 @@ impl Gpus {
             for index in 0.. {
                 let Ok(adapter) = factory.EnumAdapters1(index) else { break };
                 let Ok(desc) = adapter.GetDesc1() else { continue };
-                let name = String::from_utf16_lossy(&desc.Description);
-                let name = name.trim_end_matches('\0').trim().to_string();
+                let name = crate::platform::fixed_text(&desc.Description);
+                let name = name.trim();
                 // Adapter layar virtual muncul sebagai kembaran GPU aslinya.
-                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || adapters.iter().any(|a| a.name == name) {
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || adapters.iter().any(|a| &*a.name == name) {
                     continue;
                 }
                 let luid = desc.AdapterLuid;
@@ -139,17 +144,18 @@ impl Gpus {
                 let mut request = OpenAdapter { luid, handle: 0 };
                 let handle = if open(&mut request) == 0 { request.handle } else { 0 };
                 let engine = Engine { busy: 0, read_at: Instant::now(), idle: 0 };
-                adapters.push(Adapter { name, luid, handle, engines: vec![engine; nodes.min(64)] });
+                let (name, segments) = (name.into(), result[0] as u32);
+                adapters.push(Adapter { name, segments, luid, handle, engines: vec![engine; nodes.min(64)] });
             }
             let mut gpus = Self { statistics, adapter_info, adapters, turn: 0 };
             // Pembacaan pertama hanya jadi pembanding.
-            gpus.read(false);
+            gpus.read(false, false);
             Some(gpus)
         }
     }
 
     /// Persentase engine tersibuk per GPU sejak pembacaan sebelumnya, seperti Task Manager.
-    pub fn read(&mut self, with_temperature: bool) -> Vec<Reading> {
+    pub fn read(&mut self, with_temperature: bool, with_memory: bool) -> Vec<Reading> {
         self.turn = self.turn.wrapping_add(1);
         let turn = self.turn;
         let (statistics, adapter_info) = (self.statistics, self.adapter_info);
@@ -165,9 +171,11 @@ impl Gpus {
                         load = load.max(engine.update(result[0], Instant::now()));
                     }
                 }
+                let memory = with_memory.then(|| memory(statistics, adapter.luid, adapter.segments)).flatten();
                 Reading {
                     name: adapter.name.clone(),
                     load: (load * 100.0).min(100.0) as f32,
+                    memory,
                     celsius: if with_temperature { temperature(adapter_info, adapter.handle) } else { None },
                 }
             })
@@ -178,6 +186,14 @@ impl Gpus {
 fn query(call: Call<QueryStatistics>, luid: LUID, kind: i32, node: u32) -> Option<[u64; 97]> {
     let mut request = QueryStatistics { kind, luid, process: std::ptr::null_mut(), result: [0; 97], node };
     (unsafe { call(&mut request) } == 0).then_some(request.result)
+}
+
+/// Jumlah semua segmen yang benar-benar ada di GPU, bukan yang meminjam RAM.
+fn memory(call: Call<QueryStatistics>, luid: LUID, segments: u32) -> Option<(u64, u64)> {
+    // Isinya CommitLimit, BytesCommitted, dan di 32 bit ke-10 penanda memori pinjaman.
+    let own = (0..segments.min(16)).filter_map(|id| query(call, luid, STATISTICS_SEGMENT, id)).filter(|r| r[5] as u32 == 0);
+    let (used, total) = own.fold((0, 0), |(used, total), r| (used + r[1], total + r[0]));
+    (total > 0).then_some((used, total))
 }
 
 fn temperature(call: Call<QueryAdapterInfo>, handle: u32) -> Option<f32> {

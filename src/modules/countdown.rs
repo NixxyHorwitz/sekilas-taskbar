@@ -1,10 +1,22 @@
 //! Hitung mundur ke tanggal penting.
 
-use super::{Clicked, Detail, Element, Module};
+use super::calendar::short_month;
+use super::{Clicked, Detail, Element, Mark, Module, Reading, Style, compose};
 use crate::config::Config;
-use crate::store::{parse_date, today};
+use crate::store::{civil_from_days, parse_date, today};
 
 pub struct Countdown;
+
+const GLYPH: char = '\u{E7C1}';
+const VIOLET: u32 = 0x7C5CFC;
+const STYLES: &[Style] = &[
+    ("ikon", "Ikon"),
+    ("kalender", "Lembar kalender"),
+    ("cincin", "Cincin"),
+    ("lencana", "Lencana"),
+    ("kartu", "Kartu"),
+    ("besar", "Angka besar"),
+];
 
 /// Judul panjang dipotong supaya tidak menghabiskan taskbar.
 pub fn shorten(text: &str, limit: usize) -> String {
@@ -44,25 +56,75 @@ impl Module for Countdown {
 
     fn view(&self, cfg: &Config, detail: Detail) -> Vec<Element> {
         let title = cfg.countdown.title.trim();
-        if detail != Detail::Full {
-            let Some(day) = parse_date(&cfg.countdown.date) else {
-                return vec![Element::Icon { glyph: '\u{E787}', badge: String::new(), action: 0 }];
+        let style = self.style(cfg);
+        let Some(day) = parse_date(&cfg.countdown.date) else {
+            return match detail {
+                Detail::Mini => vec![Element::Icon { glyph: GLYPH, action: 0 }],
+                _ => compose("ikon", detail, Reading {
+                    glyph: GLYPH,
+                    color: None,
+                    value: "Hitung mundur",
+                    short: "",
+                    widest: "",
+                    caption: if detail == Detail::Full { "Klik, pilih tanggal" } else { "" },
+                    action: 0,
+                }),
             };
-            let left = short(day - today());
-            let (top, bottom) = match detail {
-                Detail::Compact if !title.is_empty() => (shorten(title, 10), left),
-                Detail::Compact => ("Tersisa".into(), left),
-                _ => (left, String::new()),
-            };
-            return vec![Element::Info { glyph: None, top, bottom, widest: "", action: 0 }];
-        }
-        let (top, bottom) = match parse_date(&cfg.countdown.date) {
-            Some(day) => {
-                (if title.is_empty() { "Hitung mundur".into() } else { shorten(title, 20) }, describe(day - today()))
-            }
-            None => ("Hitung mundur".into(), "Klik, pilih tanggal".into()),
         };
-        vec![Element::Info { glyph: Some('\u{E787}'), top, bottom, widest: "", action: 0 }]
+        let days = day - today();
+        let left = short(days);
+        let name = match (title.is_empty(), detail) {
+            (true, Detail::Full) => "Hitung mundur".into(),
+            (true, _) => "Tersisa".into(),
+            (_, Detail::Full) => shorten(title, 20),
+            _ => shorten(title, 10),
+        };
+        let info = |top: String, bottom: String| Element::Info { glyph: None, top, bottom, widest: "", action: 0 };
+        match (style, detail) {
+            ("kalender", _) => {
+                let (_, month, date) = civil_from_days(day);
+                let mark = Mark::Page { head: short_month(month).to_uppercase(), number: date.to_string(), color: VIOLET };
+                let page = Element::Mark { mark, action: 0 };
+                match detail {
+                    Detail::Full => vec![page, info(name, describe(days))],
+                    Detail::Compact => vec![page, info(left, String::new())],
+                    Detail::Mini => vec![page],
+                }
+            }
+            ("cincin", _) => {
+                // Cincin mengisi selama seratus hari terakhir.
+                let level = (1.0 - days as f32 / 100.0).clamp(0.0, 1.0);
+                let ring = Element::Mark { mark: Mark::Ring { level, text: days.abs().min(999).to_string(), glyph: None, color: Some(VIOLET) }, action: 0 };
+                match detail {
+                    Detail::Full => vec![ring, info(name, describe(days))],
+                    Detail::Compact => vec![ring, info(name, String::new())],
+                    Detail::Mini => vec![ring],
+                }
+            }
+            ("besar", Detail::Full) => {
+                let unit = if days >= 0 { "hari lagi" } else { "hari lalu" };
+                compose(style, detail, Reading {
+                    glyph: GLYPH,
+                    color: None,
+                    value: &days.abs().to_string(),
+                    short: "",
+                    widest: "",
+                    caption: &format!("{unit} · {name}"),
+                    action: 0,
+                })
+            }
+            (_, Detail::Mini) if style != "lencana" => vec![info(left, String::new())],
+            _ => {
+                // Judul dulu, karena angkanya baru berarti setelah tahu ini hitungan apa.
+                let below = if detail == Detail::Full { describe(days) } else { left };
+                let (value, caption) = if style == "besar" { (below, String::new()) } else { (name, below) };
+                compose(style, detail, Reading { glyph: GLYPH, color: Some(VIOLET), value: &value, short: "", widest: "", caption: &caption, action: 0 })
+            }
+        }
+    }
+
+    fn styles(&self) -> &'static [Style] {
+        STYLES
     }
 
     fn click(&mut self, _action: u32, _cfg: &Config) -> Clicked {

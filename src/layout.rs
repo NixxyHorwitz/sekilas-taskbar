@@ -43,6 +43,16 @@ pub struct Item {
     pub place: Option<Position>,
     /// Salah satu indikator sejenis, yang diringkas bersama supaya tampilannya seragam.
     pub twin: bool,
+    /// Tingkatnya dipilih pengguna, jadi hanya diringkas kalau yang lain sudah tidak cukup.
+    pub pinned: bool,
+}
+
+/// Aturan jarak dan perapian yang berlaku untuk semua modul.
+#[derive(Clone, Copy, Debug)]
+pub struct Rules {
+    pub gap: i32,
+    /// Rapikan sendiri: tanpa celah, pindah ke sisi yang lega, dan teks melebar ke ruang sisa.
+    pub fit: bool,
 }
 
 impl Item {
@@ -64,7 +74,7 @@ pub struct Spot {
 const SNAP: i32 = 6;
 
 /// `None` di hasil berarti modul itu tidak tampil atau tidak kebagian ruang.
-pub fn arrange(items: &[Item], space: Space, gap: i32) -> Vec<Option<Spot>> {
+pub fn arrange(items: &[Item], space: Space, Rules { gap, fit }: Rules) -> Vec<Option<Spot>> {
     let mut left = chain(items, Side::Left);
     let mut right = chain(items, Side::Right);
     let unplaced = |i: &usize| items[*i].place.is_none() && !items[*i].levels.is_empty();
@@ -87,16 +97,21 @@ pub fn arrange(items: &[Item], space: Space, gap: i32) -> Vec<Option<Spot>> {
             left.pop();
         }
     }
+    if fit {
+        balance(items, [&mut left, &mut right], [space.room(Side::Left), space.room(Side::Right)], gap);
+        guests.clear();
+    }
 
     let mut spots = vec![None; items.len()];
     for (side, group) in [(Side::Left, left), (Side::Right, right)] {
         let room = space.room(side);
-        let sizes = squeeze(items, &group, room, gap);
+        let sizes = squeeze(items, &group, room, gap, fit);
         let mut placed = Vec::with_capacity(group.len());
         let mut edge = 0;
         for (&i, &(level, width)) in group.iter().zip(&sizes) {
             let place = items[i].place.filter(|p| p.side == side);
             let distance = match place {
+                _ if fit => edge,
                 _ if guests.contains(&i) => (room - width).max(edge),
                 Some(p) => {
                     // Jarak di sisi kiri dihitung dari tepi taskbar, bukan dari ruang kosongnya.
@@ -129,6 +144,22 @@ fn chain(items: &[Item], side: Side) -> Vec<usize> {
     found
 }
 
+/// Memindahkan modul dari sisi yang sesak ke sisi yang lega, selama ada yang jadi lebih rinci.
+fn balance(items: &[Item], sides: [&mut Vec<usize>; 2], rooms: [i32; 2], gap: i32) {
+    let cost = |side: &Vec<usize>, room: i32| -> usize { squeeze(items, side, room, gap, false).iter().map(|s| s.0).sum() };
+    for _ in 0..items.len() {
+        let now = [0, 1].map(|k| cost(sides[k], rooms[k]));
+        let best = [(0, 1), (1, 0)].into_iter().filter(|&(from, _)| now[from] > 0).find(|&(from, to)| {
+            let (mut source, mut target) = (sides[from].clone(), sides[to].clone());
+            target.push(take_last(items, &mut source));
+            fits(items, &target, rooms[to], gap) && cost(&source, rooms[from]) + cost(&target, rooms[to]) < now[0] + now[1]
+        });
+        let Some((from, to)) = best else { return };
+        let moved = take_last(items, sides[from]);
+        sides[to].push(moved);
+    }
+}
+
 fn take_last(items: &[Item], group: &mut Vec<usize>) -> usize {
     let last = group.iter().rposition(|&i| !items[i].levels.is_empty()).unwrap();
     group.remove(last)
@@ -144,7 +175,7 @@ fn fits(items: &[Item], group: &[usize], room: i32, gap: i32) -> bool {
 ///
 /// Teks dipersempit dulu. Kalau belum cukup, modul diringkas satu per satu: yang paling rinci
 /// lebih dulu, dan sebisa mungkin satu modul yang penghematannya pas.
-fn squeeze(items: &[Item], group: &[usize], room: i32, gap: i32) -> Vec<(usize, i32)> {
+fn squeeze(items: &[Item], group: &[usize], room: i32, gap: i32, grow: bool) -> Vec<(usize, i32)> {
     let mut levels = vec![0; group.len()];
     let at = |k: usize, level: usize| items[group[k]].levels.get(level).copied().unwrap_or_default();
     // Tingkat berikutnya yang memang lebih sempit.
@@ -161,8 +192,9 @@ fn squeeze(items: &[Item], group: &[usize], room: i32, gap: i32) -> Vec<(usize, 
             let to = next(k, levels[k])?;
             Some((k, to, at(k, levels[k]).readable - at(k, to).readable))
         });
-        let detailed = steps.clone().map(|(k, ..)| levels[k]).min();
-        let candidates = steps.filter(|(k, ..)| Some(levels[*k]) == detailed);
+        let rank = |k: usize| (items[group[k]].pinned, levels[k]);
+        let detailed = steps.clone().map(|(k, ..)| rank(k)).min();
+        let candidates = steps.filter(|(k, ..)| Some(rank(*k)) == detailed);
         let best = candidates.min_by_key(|&(_, _, saved)| if saved >= over { (0, saved) } else { (1, -saved) });
         let Some((k, to, saved)) = best else { break };
         levels[k] = to;
@@ -189,14 +221,23 @@ fn squeeze(items: &[Item], group: &[usize], room: i32, gap: i32) -> Vec<(usize, 
         }
     }
     let mut spare = (-over).max(0);
-    (0..group.len())
+    let mut sizes: Vec<(usize, i32)> = (0..group.len())
         .map(|k| {
-            let Widths { ideal, readable } = at(k, levels[k]);
+            let Widths { ideal, readable, .. } = at(k, levels[k]);
             let extra = (ideal - readable).min(spare);
             spare -= extra;
             (levels[k], readable + extra)
         })
-        .collect()
+        .collect();
+    if grow {
+        // Judul yang terpotong boleh memakai ruang yang masih kosong.
+        for (k, size) in sizes.iter_mut().enumerate() {
+            let extra = (at(k, size.0).most - size.1).clamp(0, spare);
+            spare -= extra;
+            size.1 += extra;
+        }
+    }
+    sizes
 }
 
 /// Satu modul di barisan baru: indeks, jarak dari ujung, lebar, dan apakah ia menempel.
@@ -267,15 +308,18 @@ mod tests {
     }
 
     fn levels(widths: &[(i32, i32)], place: Option<Position>) -> Item {
-        Item { levels: widths.iter().map(|&(ideal, readable)| Widths { ideal, readable }).collect(), place, twin: false }
+        Item { levels: widths.iter().map(|&(ideal, readable)| Widths { ideal, readable, most: ideal }).collect(), place, twin: false, pinned: false }
     }
 
     fn fixed(width: i32, place: Option<Position>) -> Item {
         levels(&[(width, width)], place)
     }
 
+    const LOOSE: Rules = Rules { gap: 4, fit: false };
+    const FIT: Rules = Rules { gap: 4, fit: true };
+
     fn xs(items: &[Item], space: Space) -> Vec<Option<(i32, i32)>> {
-        arrange(items, space, 4).into_iter().map(|s| s.map(|s| (s.x, s.width))).collect()
+        arrange(items, space, LOOSE).into_iter().map(|s| s.map(|s| (s.x, s.width))).collect()
     }
 
     #[test]
@@ -298,7 +342,7 @@ mod tests {
         let song = |width| fixed(width, at(Side::Right, 54, true));
         assert_eq!(xs(&row(song(240)), SPACE), [Some((1352, 50)), Some((1406, 240)), Some((1650, 50)), Some((1250, 50))]);
         assert_eq!(xs(&row(song(40)), SPACE), [Some((1552, 50)), Some((1606, 40)), Some((1650, 50)), Some((1250, 50))]);
-        let hidden = Item { levels: Vec::new(), place: at(Side::Right, 54, true), twin: false };
+        let hidden = Item { levels: Vec::new(), place: at(Side::Right, 54, true), twin: false, pinned: false };
         assert_eq!(xs(&row(hidden), SPACE), [Some((1596, 50)), None, Some((1650, 50)), Some((1250, 50))]);
     }
 
@@ -321,7 +365,7 @@ mod tests {
         let cpu = levels(&[(100, 100), (60, 60), (30, 30)], None);
         let items = [song, cpu];
         let room = |n| Space { left: (0, 0), right: (0, n) };
-        let result = |n| arrange(&items, room(n), 4).into_iter().map(|s| s.map(|s| (s.level, s.width))).collect::<Vec<_>>();
+        let result = |n| arrange(&items, room(n), LOOSE).into_iter().map(|s| s.map(|s| (s.level, s.width))).collect::<Vec<_>>();
         assert_eq!(result(500), [Some((0, 240)), Some((0, 100))]);
         assert_eq!(result(300), [Some((0, 196)), Some((0, 100))]);
         // Cukup satu modul yang diringkas, yaitu yang hematnya paling pas.
@@ -340,8 +384,41 @@ mod tests {
     fn similar_gauges_get_compact_together() {
         let gauge = || Item { twin: true, ..levels(&[(50, 50), (40, 40), (30, 30)], None) };
         let items = [levels(&[(200, 100)], None), gauge(), gauge()];
-        let spots = arrange(&items, Space { left: (0, 0), right: (0, 205) }, 4);
+        let spots = arrange(&items, Space { left: (0, 0), right: (0, 205) }, LOOSE);
         assert_eq!(spots.iter().flatten().map(|s| (s.level, s.width)).collect::<Vec<_>>(), [(0, 117), (1, 40), (1, 40)]);
+    }
+
+    #[test]
+    fn fitting_closes_gaps_and_uses_the_roomy_side() {
+        let items = [fixed(50, at(Side::Right, 200, false)), fixed(50, at(Side::Right, 0, false)), fixed(30, at(Side::Left, 90, false))];
+        let spots = arrange(&items, SPACE, FIT);
+        assert_eq!(spots.iter().flatten().map(|s| s.x).collect::<Vec<_>>(), [1596, 1650, 0]);
+
+        // Kanan sesak sampai harus meringkas, padahal kiri kosong.
+        let wide = |offset| levels(&[(200, 200), (60, 60)], at(Side::Right, offset, true));
+        let items = [wide(0), wide(204), wide(408)];
+        let space = Space { left: (0, 400), right: (1000, 1420) };
+        let spots = arrange(&items, space, FIT);
+        assert_eq!(spots.iter().flatten().map(|s| (s.side, s.level)).collect::<Vec<_>>(), [(Side::Right, 0), (Side::Right, 0), (Side::Left, 0)]);
+        // Tanpa ruang di kiri, semuanya tetap di kanan dan tetap tampil.
+        let spots = arrange(&items, Space { left: (0, 0), ..space }, FIT);
+        assert!(spots.iter().all(|s| s.is_some_and(|s| s.side == Side::Right)));
+    }
+
+    #[test]
+    fn fitting_lets_long_titles_use_spare_room() {
+        let mut song = levels(&[(240, 150)], None);
+        song.levels[0].most = 400;
+        let width = |n, rules| arrange(&[song.clone(), fixed(100, None)], Space { left: (0, 0), right: (0, n) }, rules)[0].unwrap().width;
+        assert_eq!([width(350, FIT), width(450, FIT), width(900, FIT), width(900, LOOSE)], [246, 346, 400, 240]);
+    }
+
+    #[test]
+    fn chosen_detail_is_kept_until_nothing_else_helps() {
+        let two = || levels(&[(100, 100), (40, 40)], None);
+        let items = [Item { pinned: true, ..two() }, two()];
+        let level = |n| arrange(&items, Space { left: (0, 0), right: (0, n) }, FIT).iter().map(|s| s.unwrap().level).collect::<Vec<_>>();
+        assert_eq!([level(204), level(150), level(90)], [vec![0, 0], vec![0, 1], vec![1, 1]]);
     }
 
     #[test]
@@ -381,7 +458,7 @@ mod tests {
 
     #[test]
     fn hidden_modules_keep_their_place_in_the_row() {
-        let hidden = |offset| Item { levels: Vec::new(), place: at(Side::Right, offset, true), twin: false };
+        let hidden = |offset| Item { levels: Vec::new(), place: at(Side::Right, offset, true), twin: false, pinned: false };
         let items = [fixed(50, at(Side::Right, 0, true)), hidden(54), fixed(50, at(Side::Right, 100, true)), hidden(200)];
         let links = settle(&items, Side::Right, vec![(0, 0, 50), (2, 54, 50)], 500, 4).unwrap();
         assert_eq!(links, [(0, 0, 50, true), (1, 53, 0, true), (2, 54, 50, true), (3, 107, 0, true)]);

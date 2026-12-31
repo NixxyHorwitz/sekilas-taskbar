@@ -6,9 +6,12 @@ use super::style::{
     slider, strong, switch, text,
 };
 use super::{App, Page, about};
-use crate::config::{Chime, Config, DRAWER, Display, FanSource, Look, Mode, Shape, Side, WeatherConfig, ZOOM};
+use crate::config::{
+    Chime, Config, DRAWER, Display, FanSource, Link, Look, Mode, STATS, SYSTEM, Shape, Side, WeatherConfig, ZOOM, accepts, is_drawer, is_stat,
+};
 use crate::modules::weather::{Place, search};
-use crate::modules::{Detail, Element, clock, countdown, glyph, pomodoro, stats};
+use crate::modules::{Detail, Element, actions, clock, countdown, glyph, prayer, stats};
+use crate::modules;
 use crate::sound::{self, Event};
 use crate::store::{Task, date_text, long_date, parse_date, today, weekday};
 use crate::popup::menu::MODES;
@@ -65,13 +68,16 @@ impl Search {
 }
 
 /// Gaya siap pakai untuk semua indikator.
-fn presets() -> [(&'static str, Look); 6] {
+fn presets() -> [(&'static str, Look); 9] {
     [
         ("Bawaan", Look::default()),
         ("Minimalis", Look::new(Shape::Text, "auto", true, false)),
         ("Cincin", Look::new(Shape::Ring, "auto", true, false)),
         ("Grafik", Look::new(Shape::Graph, "#4CC2FF", true, false)),
         ("Neon", Look::new(Shape::Line, "#B388FF", true, true)),
+        ("Gelombang", Look::new(Shape::Area, "#2ED3B7", true, false)),
+        ("Speedometer", Look::new(Shape::Arc, "auto", true, false)),
+        ("Lampu", Look::new(Shape::Segments, "auto", true, false)),
         ("Monokrom", Look::new(Shape::Bar, "#E6E6E6", true, false)),
     ]
 }
@@ -143,20 +149,27 @@ impl App {
         });
 
         section(ui, "Peta taskbar");
-        note(ui, "Seret modul untuk memindahkannya, atau ke atas laci untuk menggabungkannya. Klik untuk membuka setelannya.");
+        note(ui, "Seret modul untuk memindahkannya. Tahan di atas modul lain untuk menggabungkan keduanya: statistik jadi satu modul Sistem, yang lain jadi laci.");
         self.taskbar_map(ui);
-        if button(ui, "Kembalikan posisi bawaan") {
-            self.cfg.positions = Config::default_positions();
-        }
+        ui.horizontal(|ui| {
+            if button(ui, "Kembalikan posisi bawaan") {
+                self.cfg.positions = Config::default_positions();
+            }
+            let mut fit = self.cfg.auto_fit;
+            if switch(ui, &mut fit).changed() {
+                self.cfg.auto_fit = fit;
+            }
+            ui.label(egui::RichText::new("Rapikan otomatis").font(text(13.0)));
+        });
 
         section(ui, "Modul");
         let gap = 10.0;
         let columns = if ui.available_width() > 560.0 { 3 } else { 2 };
         let width = (ui.available_width() - gap * (columns - 1) as f32) / columns as f32;
-        for first in (0..self.modules.len()).step_by(columns) {
+        for line in self.listed().chunks(columns) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                for index in first..(first + columns).min(self.modules.len()) {
+                for &index in line {
                     self.module_card(ui, index, vec2(width, 122.0));
                 }
             });
@@ -180,7 +193,11 @@ impl App {
         }
         let middle = rect.bottom() - 26.0;
         ui.painter().text(pos2(rect.left() + 22.0, middle), Align2::CENTER_CENTER, glyph(id), icon(14.0), p.dim);
-        let name = if self.cfg.in_drawer(id) { &format!("{name} · di laci") } else { name };
+        let name = match self.cfg.container(id) {
+            Some(SYSTEM) => &format!("{name} · di Sistem"),
+            Some(_) => &format!("{name} · di laci"),
+            None => name,
+        };
         let label = Rect::from_min_max(pos2(rect.left() + 36.0, middle - 14.0), pos2(rect.right() - 58.0, middle + 14.0));
         ui.painter().with_clip_rect(label).text(label.left_center(), Align2::LEFT_CENTER, name, text(13.5), p.text);
         let place = Rect::from_center_size(pos2(rect.right() - 32.0, middle), vec2(40.0, 22.0));
@@ -234,6 +251,9 @@ impl App {
                         self.cfg.set_display(id, Display { zoom, ..self.cfg.display(id) });
                     }
                 }
+            });
+            row(ui, "Rapikan otomatis", "Tanpa celah, pindah ke sisi yang lega, dan judul melebar kalau masih ada ruang", |ui| {
+                switch(ui, &mut self.cfg.auto_fit);
             });
             row(ui, "Jarak antar modul", "Makin kecil, makin banyak yang muat", |ui| {
                 slider(ui, &mut self.cfg.gap, 0..=40, " px");
@@ -361,6 +381,7 @@ impl App {
         ui.add_space(4.0);
 
         self.detail_tiles(ui, index);
+        self.style_tiles(ui, index);
         ui.add_space(4.0);
 
         card(ui, |ui| {
@@ -371,13 +392,21 @@ impl App {
                 }
             });
             if on {
-                let mut place = if self.cfg.in_drawer(id) { None } else { Some(self.side_of(index)) };
+                let now = self.cfg.container(id);
+                let mut place = (now.is_none().then(|| self.side_of(index)), now);
+                let mut options = vec![((Some(Side::Left), None), "Kiri"), ((Some(Side::Right), None), "Kanan")];
+                // Wadah yang sedang dipakai, ditambah satu laci kalau belum ada.
+                let any_drawer = Config::containers().any(|c| is_drawer(c) && self.cfg.shows(c));
+                for container in Config::containers().filter(|c| accepts(c, id)) {
+                    if self.cfg.shows(container) || now == Some(container) || container == DRAWER && !any_drawer {
+                        let label = if container == SYSTEM { "Sistem" } else { modules::drawer::name(container) };
+                        options.push(((None, Some(container)), label));
+                    }
+                }
                 row(ui, "Letak", "Posisi tepatnya bisa diseret di peta Beranda, atau langsung di taskbar", |ui| {
-                    let options = [(Some(Side::Left), "Kiri"), (Some(Side::Right), "Kanan"), (None, "Laci")];
-                    let options = if id == DRAWER { &options[..2] } else { &options };
-                    if segmented(ui, &mut place, options) {
-                        self.cfg.set_in_drawer(id, place.is_none());
-                        if let Some(side) = place {
+                    if segmented(ui, &mut place, &options) {
+                        self.cfg.put(id, place.1);
+                        if let Some(side) = place.0 {
                             self.move_to(index, side);
                         }
                     }
@@ -394,11 +423,17 @@ impl App {
         });
 
         match id {
-            DRAWER => self.drawer_page(ui),
+            id if is_drawer(id) => self.drawer_page(ui, id),
+            SYSTEM => self.system_page(ui),
+            "prayer" => self.prayer_page(ui),
+            "actions" => self.actions_page(ui),
+            "volume" => note(ui, "Gulir di atas modulnya untuk mengubah volume. Klik untuk melihat volume tiap aplikasi."),
+            "mic" => note(ui, "Klik modulnya untuk mematikan mikrofon di semua aplikasi. Gulir untuk mengubah kepekaannya."),
             "weather" => self.weather_page(ui),
             "media" => self.media_page(ui),
             "todo" => self.todo_page(ui),
             "pomodoro" => self.pomodoro_page(ui),
+            "calendar" | "stopwatch" => {}
             "net" => {
                 section(ui, "Satuan");
                 card(ui, |ui| {
@@ -422,7 +457,8 @@ impl App {
                 });
             }
             "countdown" => self.countdown_page(ui),
-            _ => self.gauge_page(ui, index, id),
+            id if is_stat(id) => self.gauge_page(ui, index, id),
+            _ => {}
         }
     }
 
@@ -456,15 +492,54 @@ impl App {
         });
     }
 
-    fn drawer_page(&mut self, ui: &mut Ui) {
-        section(ui, "Isi laci");
-        note(ui, "Modul di dalam laci tidak memakan tempat di taskbar. Bisa juga diseret langsung ke atas tombol laci.");
-        let mut order: Vec<&'static str> = Vec::new();
-        for item in &self.cfg.drawer.items {
-            order.extend(self.modules.iter().map(|m| m.id()).find(|id| id == item));
+    /// Pilihan gaya, masing-masing dengan pratinjau isinya yang sekarang.
+    fn style_tiles(&mut self, ui: &mut Ui, index: usize) {
+        section(ui, "Gaya");
+        let p = Palette::of(ui);
+        let (id, current) = (self.modules[index].id(), self.modules[index].style(&self.cfg));
+        let gap = 10.0;
+        let width = (ui.available_width() - 2.0 * gap) / 3.0;
+        for chunk in self.modules[index].styles().chunks(3) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &(key, name) in chunk {
+                    let (rect, response) = ui.allocate_exact_size(vec2(width, 90.0), Sense::click());
+                    let chosen = key == current;
+                    let ink = if chosen || response.hovered() { p.accent } else { p.line };
+                    ui.painter().rect_filled(rect, 10.0, p.card);
+                    ui.painter().rect_stroke(rect, 10.0, Stroke::new(if chosen { 2.0_f32 } else { 1.0 }, ink), StrokeKind::Inside);
+                    let top = Rect::from_min_size(rect.min + vec2(7.0, 7.0), vec2(width - 14.0, 54.0));
+                    ui.painter().rect_filled(top, 7.0, taskbar_color(self.previews.light));
+                    let mut cfg = self.cfg.clone();
+                    self.modules[index].set_style(key, &mut cfg);
+                    // Tanpa tanggal, semua gaya hitung mundur akan terlihat sama.
+                    if parse_date(&cfg.countdown.date).is_none() {
+                        (cfg.countdown.title, cfg.countdown.date) = ("Liburan".into(), date_text(today() + 30));
+                    }
+                    let mut elements = self.sample_with(&cfg, index, Detail::Full);
+                    if let [Element::Timer(timer)] = elements.as_mut_slice() {
+                        // Contohnya dibuat sedang berjalan supaya bedanya kelihatan.
+                        if !timer.running {
+                            (timer.running, timer.glyph, timer.level, timer.time) = (true, glyph("pomodoro"), 0.7, "17:30".into());
+                        }
+                    }
+                    self.draw_preview(ui, &format!("style-{id}-{key}"), &elements, top.shrink2(vec2(4.0, 2.0)), 1.0);
+                    let at = pos2(rect.center().x, rect.bottom() - 15.0);
+                    ui.painter().text(at, Align2::CENTER_CENTER, name, text(12.5), p.text);
+                    if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.modules[index].set_style(key, &mut self.cfg);
+                    }
+                }
+            });
         }
+    }
+
+    /// Daftar isi sebuah laci atau gabungan, yang bisa dinyalakan dan diurutkan.
+    fn contents(&mut self, ui: &mut Ui, container: &'static str, candidates: &[&'static str]) {
+        let items = self.cfg.group(container).items.clone();
+        let mut order: Vec<&'static str> = items.iter().filter_map(|i| candidates.iter().copied().find(|id| id == i)).collect();
         let inside = order.len();
-        order.extend(self.modules.iter().map(|m| m.id()).filter(|id| *id != DRAWER && !self.cfg.drawer.items.iter().any(|i| i == id)));
+        order.extend(candidates.iter().filter(|id| !items.iter().any(|i| i == *id)));
         let (mut toggled, mut raised) = (None, None);
         card(ui, |ui| {
             for (k, id) in order.iter().enumerate() {
@@ -483,18 +558,103 @@ impl App {
             }
         });
         if let Some(k) = raised {
-            self.cfg.drawer.items.retain(|item| order.contains(&item.as_str()));
-            self.cfg.drawer.items.swap(k, k - 1);
+            let group = self.cfg.group_mut(container);
+            group.items.retain(|item| order.contains(&item.as_str()));
+            group.items.swap(k, k - 1);
         }
         if let Some((id, on)) = toggled {
-            self.cfg.set_in_drawer(id, on);
+            self.cfg.put(id, on.then_some(container));
+        }
+        if inside > 0 && button(ui, "Kembalikan semua ke taskbar") {
+            self.cfg.dissolve(container);
         }
         section(ui, "Cara buka");
         card(ui, |ui| {
-            row(ui, "Buka saat mouse diarahkan", "Kalau mati, laci terbuka dengan klik", |ui| {
-                switch(ui, &mut self.cfg.drawer.open_on_hover);
+            row(ui, "Buka saat mouse diarahkan", "Kalau mati, terbuka dengan klik", |ui| {
+                switch(ui, &mut self.cfg.group_mut(container).open_on_hover);
             });
         });
+    }
+
+    fn drawer_page(&mut self, ui: &mut Ui, id: &'static str) {
+        section(ui, "Isi laci");
+        note(ui, "Modul di dalam laci tidak memakan tempat di taskbar. Bisa juga diseret langsung ke atas tombol laci.");
+        let all: Vec<_> = self.modules.iter().map(|m| m.id()).filter(|m| !is_drawer(m)).collect();
+        self.contents(ui, id, &all);
+    }
+
+    fn system_page(&mut self, ui: &mut Ui) {
+        section(ui, "Yang digabung");
+        note(ui, "Klik modulnya di taskbar untuk melihat grafik, beban tiap inti, memori GPU, dan proses yang paling berat.");
+        self.contents(ui, SYSTEM, &STATS);
+    }
+
+    fn prayer_page(&mut self, ui: &mut Ui) {
+        section(ui, "Jadwal");
+        let place = prayer::place(&self.cfg).map(|p| p.0);
+        let same = "Sama dengan kota cuaca".to_string();
+        card(ui, |ui| {
+            let detail = place.map_or("Belum ada kota".into(), |city| format!("Sekarang memakai {city}"));
+            row(ui, "Kota", &detail, |ui| {
+                let names: Vec<_> = std::iter::once(same.clone()).chain(prayer::CITIES.map(|c| c.0.to_string())).collect();
+                let now = if self.cfg.prayer.city.is_empty() { same.clone() } else { self.cfg.prayer.city.clone() };
+                if let Some(i) = choose(ui, "prayer", &now, &names) {
+                    self.cfg.prayer.city = if i == 0 { String::new() } else { names[i].clone() };
+                }
+            });
+            row(ui, "Ingatkan saat waktunya tiba", "", |ui| {
+                switch(ui, &mut self.cfg.prayer.remind);
+            });
+            row(ui, "Koreksi", "Kalau jadwal masjid setempat berbeda sedikit", |ui| {
+                slider(ui, &mut self.cfg.prayer.adjust, -30..=30, " menit");
+            });
+        });
+        note(ui, "Dihitung dari letak matahari dengan sudut Kementerian Agama (Subuh 20°, Isya 18°), mengikuti jam komputer ini. Bisa berbeda satu atau dua menit dari jadwal resmi.");
+    }
+
+    fn actions_page(&mut self, ui: &mut Ui) {
+        section(ui, "Tombol");
+        let mut toggled = None;
+        card(ui, |ui| {
+            for ((id, name, ..), k) in actions::ACTIONS.into_iter().zip(0..) {
+                row(ui, name, "", |ui| {
+                    let mut on = self.cfg.actions.items.iter().any(|i| i == id);
+                    ui.push_id(id, |ui| {
+                        if switch(ui, &mut on).changed() {
+                            toggled = Some(k);
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(k) = toggled {
+            actions::toggle(&mut self.cfg.actions, k);
+        }
+        section(ui, "Pintasan sendiri");
+        note(ui, "Isi dengan alamat web, folder, atau program. Contoh: https://github.com atau D:\\Kerja.");
+        let mut removed = None;
+        card(ui, |ui| {
+            ui.add_space(6.0);
+            for (link, k) in self.cfg.actions.links.iter_mut().zip(0..) {
+                ui.push_id(k, |ui| {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, '\u{E74D}', "Hapus") {
+                            removed = Some(k);
+                        }
+                        let width = (ui.available_width() - 160.0).max(80.0);
+                        field(ui, &mut link.target, "Alamat atau program", width);
+                        field(ui, &mut link.name, "Nama", 130.0);
+                    });
+                });
+            }
+            if button(ui, "Tambah pintasan") {
+                self.cfg.actions.links.push(Link::default());
+            }
+            ui.add_space(6.0);
+        });
+        if let Some(k) = removed {
+            self.cfg.actions.links.remove(k);
+        }
     }
 
     fn gauge_page(&mut self, ui: &mut Ui, index: usize, id: &'static str) {
@@ -546,14 +706,9 @@ impl App {
             _ => {}
         }
 
-        section(ui, "Gaya");
+        section(ui, "Warna dan label");
         let mut look = self.cfg.look(id);
         card(ui, |ui| {
-            if id != "fan" {
-                row(ui, "Bentuk", "", |ui| {
-                    segmented(ui, &mut look.shape, &stats::SHAPES);
-                });
-            }
             row(ui, "Warna", if id == "fan" { "" } else { "A berarti otomatis, mengikuti beban" }, |ui| {
                 color_row(ui, &mut look.color, &stats::COLORS);
             });
@@ -777,44 +932,7 @@ impl App {
         changed || raise.or(toggle).or(remove).is_some()
     }
 
-    fn timer_styles(&mut self, ui: &mut Ui) {
-        section(ui, "Gaya");
-        let p = Palette::of(ui);
-        let gap = 10.0;
-        let width = (ui.available_width() - 2.0 * gap) / 3.0;
-        let index = self.modules.iter().position(|m| m.id() == "pomodoro").unwrap();
-        for chunk in pomodoro::STYLES.chunks(3) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for &(style, name) in chunk {
-                    let (rect, response) = ui.allocate_exact_size(vec2(width, 96.0), Sense::click());
-                    let chosen = self.cfg.pomodoro.style == style;
-                    let ink = if chosen || response.hovered() { p.accent } else { p.line };
-                    ui.painter().rect_filled(rect, 10.0, p.card);
-                    ui.painter().rect_stroke(rect, 10.0, Stroke::new(if chosen { 2.0_f32 } else { 1.0 }, ink), StrokeKind::Inside);
-                    let top = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(width - 16.0, 54.0));
-                    ui.painter().rect_filled(top, 7.0, taskbar_color(self.previews.light));
-                    let mut elements = self.modules[index].view(&self.cfg, Detail::Full);
-                    if let [Element::Timer(timer)] = elements.as_mut_slice() {
-                        // Contohnya dibuat sedang berjalan supaya bedanya kelihatan.
-                        timer.style = style;
-                        if !timer.running {
-                            (timer.running, timer.glyph, timer.level, timer.time) = (true, glyph("pomodoro"), 0.7, "17:30".into());
-                        }
-                    }
-                    self.draw_preview(ui, &format!("timer-{name}"), &elements, top.shrink2(vec2(4.0, 2.0)), 1.0);
-                    let at = pos2(rect.center().x, rect.bottom() - 17.0);
-                    ui.painter().text(at, Align2::CENTER_CENTER, name, text(13.0), p.text);
-                    if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        self.cfg.pomodoro.style = style;
-                    }
-                }
-            });
-        }
-    }
-
     fn pomodoro_page(&mut self, ui: &mut Ui) {
-        self.timer_styles(ui);
         let p = &mut self.cfg.pomodoro;
         section(ui, "Durasi");
         card(ui, |ui| {

@@ -4,7 +4,7 @@ use super::{Painter, Panel, Response};
 use crate::canvas::Area;
 use crate::config::Config;
 use crate::modules::Module;
-use crate::modules::media::{Clock, Message, NEXT, PREVIOUS, REPEAT, SEEK, SEEK_STEPS, SHUFFLE, Shared, TOGGLE, Track};
+use crate::modules::media::{Clock, Message, NEXT, PLAYER, PREVIOUS, REPEAT, SEEK, SEEK_STEPS, SHUFFLE, SOURCE, Shared, TOGGLE, Track};
 use crate::render::{Face, Theme};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -18,6 +18,8 @@ const HEIGHT: f32 = COVER + 2.0 * PAD;
 /// Letak titik tengah tombol dan baris progres dari tepi atas sampul.
 const CONTROLS: f32 = 50.0;
 const PROGRESS: f32 = 73.0;
+/// Baris keterangan saat pemutarnya bermasalah.
+const NOTE: f32 = 30.0;
 
 pub struct MediaPanel {
     track: Shared,
@@ -67,10 +69,17 @@ impl MediaPanel {
         // Semua yang lain disusun di kanan sampul, setinggi sampulnya.
         let left = square.x + size + p.px(12.0);
         let column = Area::new(left, square.y, frame.x + frame.w - p.px(PAD) - left, size);
-        let title = Area { y: column.y - p.px(1.0), h: p.px(18.0), ..column };
+        let mut title = Area { y: column.y - p.px(1.0), h: p.px(18.0), ..column };
+        if track.sources > 1 {
+            // Pindah pemutar, misalnya dari Spotify ke browser.
+            let side = p.px(20.0);
+            title.w -= side + p.px(4.0);
+            p.icon_button('\u{E8AB}', Area::new(column.x + column.w - side, title.y, side, side), SOURCE);
+        }
         p.text((Face::Strong, 14.0), &track.title, title, theme.ink(0xFF), DT_LEFT);
         let album = !track.album.is_empty() && track.album != track.title;
         let credit = if album { format!("{} · {}", track.artist, track.album) } else { track.artist.clone() };
+        let credit = if track.sources > 1 { format!("{} · {credit}", track.player()) } else { credit };
         let below = Area { y: title.y + title.h, h: p.px(16.0), ..column };
         p.text((Face::Text, 12.0), &credit, below, theme.ink(0xB8), DT_LEFT);
 
@@ -78,6 +87,20 @@ impl MediaPanel {
             self.paint_progress(p, column, track, clock);
         }
         self.paint_controls(p, column, track);
+
+        if let Some(complaint) = track.complaint() {
+            let row = Area::new(square.x, square.y + size + p.px(6.0), frame.w - p.px(2.0 * PAD), p.px(NOTE - 6.0));
+            p.canvas.fill(row, p.px(6.0), 0x30FFA23C);
+            let warm = if theme.is_light() { 0xFF9A5300 } else { 0xFFFFC27A };
+            let text = Area { x: row.x + p.px(9.0), w: row.w - p.px(18.0), ..row };
+            p.text((Face::Text, 11.5), &complaint, text, warm, DT_LEFT);
+            if track.can_open() {
+                let button = Area { x: row.x + row.w - p.px(104.0), w: p.px(104.0), ..row };
+                p.button(&format!("Buka {}", track.player()), button, theme.ink(0xFF), PLAYER);
+            }
+        } else if track.can_open() {
+            p.hit(square, PLAYER);
+        }
     }
 
     fn paint_progress(&self, p: &mut Painter, column: Area, track: &Track, clock: &Clock) {
@@ -116,21 +139,24 @@ impl MediaPanel {
         let middle = (column.x + column.w / 2.0, column.y + p.px(CONTROLS));
         let radius = p.px(14.0);
         let disc = Area::circle(middle.0, middle.1, radius);
-        let hover = p.hit(disc, TOGGLE);
-        p.canvas.fill(disc, radius, theme.ink(if hover { 0xFF } else { 0xE8 }));
+        let hover = track.toggle && p.hit(disc, TOGGLE);
+        p.canvas.fill(disc, radius, theme.ink(if hover { 0xFF } else if track.toggle { 0xE8 } else { 0x60 }));
         let (glyph, ink) = (if track.playing { '\u{E769}' } else { '\u{E768}' }, if theme.is_light() { 0xFFFFFFFF } else { 0xFF1A1B20 });
         p.icon(glyph, 12.0, disc, ink);
 
         let repeat = track.repeat.map(|mode| (if mode == Repeat::Track { '\u{E8ED}' } else { '\u{E8EE}' }, mode != Repeat::None));
         let buttons = [
-            (-68.0, SHUFFLE, 12.0, track.shuffle.map(|on| ('\u{E8B1}', on))),
-            (-36.0, PREVIOUS, 13.0, Some(('\u{E892}', false))),
-            (36.0, NEXT, 13.0, Some(('\u{E893}', false))),
-            (68.0, REPEAT, 12.0, repeat),
+            (-68.0, SHUFFLE, 12.0, track.shuffle.is_some(), ('\u{E8B1}', track.shuffle == Some(true))),
+            (-36.0, PREVIOUS, 13.0, track.previous, ('\u{E892}', false)),
+            (36.0, NEXT, 13.0, track.next, ('\u{E893}', false)),
+            (68.0, REPEAT, 12.0, repeat.is_some(), repeat.unwrap_or(('\u{E8EE}', false))),
         ];
-        for (dx, action, size, look) in buttons {
-            let Some((glyph, on)) = look else { continue };
+        for (dx, action, size, available, (glyph, on)) in buttons {
             let a = Area::circle(middle.0 + p.px(dx), middle.1, p.px(14.0));
+            if !available {
+                p.icon(glyph, size, a, theme.ink(0x40));
+                continue;
+            }
             let hover = p.hit(a, action);
             if hover {
                 p.canvas.fill(a, a.w, theme.ink(0x1C));
@@ -146,7 +172,11 @@ impl MediaPanel {
 
 impl Panel for MediaPanel {
     fn size(&self, theme: &Theme) -> (f32, f32) {
-        let height = if self.track.lock().unwrap().is_some() { HEIGHT } else { 56.0 };
+        let height = match &*self.track.lock().unwrap() {
+            Some(track) if track.trouble.is_some() => HEIGHT + NOTE,
+            Some(_) => HEIGHT,
+            None => 56.0,
+        };
         (theme.px(WIDTH).round(), theme.px(height).round())
     }
 
@@ -161,6 +191,12 @@ impl Panel for MediaPanel {
     }
 
     fn click(&mut self, action: u32) -> Response {
+        if action == PLAYER {
+            if let Some(track) = &*self.track.lock().unwrap() {
+                track.open();
+            }
+            return Response::Close;
+        }
         let _ = self.worker.send(Message::Command(action));
         Response::Stay
     }

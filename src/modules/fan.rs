@@ -4,9 +4,11 @@
 //! driver ACPI bawaannya. Program ini hanya memakai perintah baca (DSTS), tidak pernah
 //! mengubah kecepatan kipas.
 
-use super::stats::Sampler;
-use super::{Clicked, Detail, Element, Module};
-use crate::config::{Config, FanSource};
+use super::stats::{Sampler, shrink};
+use super::{Clicked, Detail, Element, Module, Style};
+use crate::config::{Config, FanSource, Shape};
+use crate::popup::Panel;
+use crate::popup::system::SystemPanel;
 use std::sync::Arc;
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Storage::FileSystem::*;
@@ -91,6 +93,18 @@ fn screen_speed(rpm: u32) -> f32 {
     if rpm == 0 { 0.0 } else { (0.15 + rpm as f32 / 6000.0 * 1.35).min(1.7) }
 }
 
+/// Putaran yang digambar sebagai penuh.
+pub const FULL_SPEED: f32 = 6500.0;
+
+const STYLES: &[Style] = &[
+    ("kipas", "Kipas berputar"),
+    ("speedometer", "Speedometer"),
+    ("cincin", "Cincin"),
+    ("batang", "Batang tegak"),
+    ("lampu", "Lampu indikator"),
+    ("angka", "Angka saja"),
+];
+
 pub struct Fan {
     sampler: Arc<Sampler>,
 }
@@ -117,13 +131,38 @@ impl Module for Fan {
             FanSource::Cpu => "RPM CPU",
             FanSource::Gpu => "RPM GPU",
         };
+        let shape = match self.style(cfg) {
+            "speedometer" => Some(Shape::Arc),
+            "cincin" => Some(Shape::Ring),
+            "batang" => Some(Shape::Bar),
+            "lampu" => Some(Shape::Segments),
+            "angka" => Some(Shape::Text),
+            _ => None,
+        };
         let mut look = cfg.look(self.id());
+        if let Some(shape) = shape {
+            look.shape = shape;
+            let (tile, _) = shrink(&mut look, detail);
+            // Empat angka tidak muat di dalam lingkaran.
+            let long = detail == Detail::Full && !matches!(shape, Shape::Ring | Shape::Arc);
+            return vec![Element::Gauge {
+                label: "Kipas".into(),
+                value: rpm.map_or("–".into(), if long { thousands } else { short }),
+                widest: if long { "8.888" } else { "8,8k" },
+                level: rpm.unwrap_or(0) as f32 / FULL_SPEED,
+                heat: 0.0,
+                history: Vec::new(),
+                look,
+                tile,
+                action: 0,
+            }];
+        }
         if detail != Detail::Full {
             (look.label, look.card) = (false, false);
         }
         let (value, widest) = match detail {
             Detail::Full => (rpm.map_or("–".into(), thousands), "8.888"),
-            Detail::Compact => (rpm.map_or("–".into(), |n| format!("{},{}k", n / 1000, n % 1000 / 100)), "8,8k"),
+            Detail::Compact => (rpm.map_or("–".into(), short), "8,8k"),
             Detail::Mini => (String::new(), ""),
         };
         vec![Element::Fan {
@@ -140,12 +179,25 @@ impl Module for Fan {
         self.sampler.latest.lock().unwrap().fans.and_then(|f| f.rpm(cfg.fan.source)) == Some(0)
     }
 
+    fn styles(&self) -> &'static [Style] {
+        STYLES
+    }
+
     fn click(&mut self, _action: u32, _cfg: &Config) -> Clicked {
-        Clicked::OpenSettings
+        Clicked::OpenPopup
+    }
+
+    fn popup(&self, cfg: &Config) -> Option<Box<dyn Panel>> {
+        Some(Box::new(SystemPanel::new(self.sampler.clone(), Some("fan"), cfg)))
     }
 }
 
-fn thousands(value: u32) -> String {
+/// "3,1k"
+pub fn short(rpm: u32) -> String {
+    format!("{},{}k", rpm / 1000, rpm % 1000 / 100)
+}
+
+pub fn thousands(value: u32) -> String {
     if value < 1000 { value.to_string() } else { format!("{}.{:03}", value / 1000, value % 1000) }
 }
 

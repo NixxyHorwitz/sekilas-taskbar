@@ -1,6 +1,6 @@
 //! Timer Pomodoro: fokus, istirahat pendek, dan istirahat panjang tiap beberapa ronde.
 
-use super::{Clicked, Detail, Element, MenuEntry, Module, Notice, Timer};
+use super::{Clicked, Detail, Element, MenuEntry, Module, Notice, Style, Timer};
 use crate::config::{Config, PomodoroConfig, TimerStyle, parse_color};
 use crate::sound::{self, Event};
 use crate::store::History;
@@ -11,8 +11,6 @@ const SKIP: u32 = 1;
 const RESET: u32 = 2;
 const AUTO_START: u32 = 3;
 const SOUND: u32 = 4;
-/// Id menu di atas ini berarti "gaya ke-(id - STYLE)".
-const STYLE: u32 = 500;
 /// Id menu di atas ini berarti "durasi fokus = id - FOCUS_BASE menit".
 const FOCUS_BASE: u32 = 1000;
 
@@ -24,13 +22,16 @@ const COFFEE: char = '\u{EC32}';
 const CORAL: u32 = 0xFF7A5C;
 const GREEN: u32 = 0x4CBF6B;
 
-pub const STYLES: [(TimerStyle, &str); 6] = [
-    (TimerStyle::Pill, "Kapsul"),
-    (TimerStyle::Dial, "Timer putar"),
-    (TimerStyle::Tomato, "Tomat"),
-    (TimerStyle::Blocks, "Balok"),
-    (TimerStyle::Flip, "Jam lipat"),
-    (TimerStyle::Plain, "Polos"),
+/// Dengan urutan yang sama seperti [`STYLES`].
+pub const KINDS: [TimerStyle; 6] =
+    [TimerStyle::Pill, TimerStyle::Dial, TimerStyle::Tomato, TimerStyle::Blocks, TimerStyle::Flip, TimerStyle::Plain];
+pub const STYLES: &[Style] = &[
+    ("kapsul", "Kapsul"),
+    ("putar", "Timer putar"),
+    ("tomat", "Tomat"),
+    ("balok", "Balok"),
+    ("lipat", "Jam lipat"),
+    ("polos", "Polos"),
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -148,6 +149,20 @@ impl Module for Pomodoro {
         })]
     }
 
+    fn styles(&self) -> &'static [Style] {
+        STYLES
+    }
+
+    fn style(&self, cfg: &Config) -> &'static str {
+        STYLES[KINDS.iter().position(|k| *k == cfg.pomodoro.style).unwrap_or(0)].0
+    }
+
+    fn set_style(&self, key: &str, cfg: &mut Config) {
+        if let Some(at) = STYLES.iter().position(|s| s.0 == key) {
+            cfg.pomodoro.style = KINDS[at];
+        }
+    }
+
     fn resting(&self, _cfg: &Config) -> bool {
         self.started.is_none() && self.banked.is_zero() && self.done == 0
     }
@@ -198,9 +213,6 @@ impl Module for Pomodoro {
         for minutes in [15, 25, 45, 60] {
             items.push(MenuEntry::new("Lama fokus (menit)", minutes.to_string(), FOCUS_BASE + minutes, cfg.focus_minutes == minutes));
         }
-        for ((style, name), id) in STYLES.into_iter().zip(STYLE..) {
-            items.push(MenuEntry::new("Gaya", name, id, cfg.style == style));
-        }
         items.push(MenuEntry::new("", "Lanjut fase otomatis", AUTO_START, cfg.auto_start));
         items.push(MenuEntry::new("", "Bunyi saat berganti fase", SOUND, cfg.sound));
         items
@@ -214,7 +226,6 @@ impl Module for Pomodoro {
             SOUND => cfg.pomodoro.sound = !cfg.pomodoro.sound,
             AUTO_START => cfg.pomodoro.auto_start = !cfg.pomodoro.auto_start,
             id if id > FOCUS_BASE => cfg.pomodoro.focus_minutes = id - FOCUS_BASE,
-            id if id >= STYLE => cfg.pomodoro.style = STYLES[(id - STYLE) as usize].0,
             _ => {}
         }
     }

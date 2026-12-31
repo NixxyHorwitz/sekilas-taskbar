@@ -27,7 +27,8 @@ jobs:
           awk -v head="## $version" '$0 == head { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
           grep -q '^- ' notes.md || { echo "CHANGELOG.md belum memuat $version"; exit 1; }
       - name: Tes
-        run: cargo test --locked
+        # Yang diuji harus sama dengan yang diterbitkan: sebagian bug hanya muncul di build teroptimasi.
+        run: cargo test --release --locked
       - name: Build
         run: cargo build --release --locked
       - name: Terbitkan

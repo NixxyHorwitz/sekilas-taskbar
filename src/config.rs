@@ -25,14 +25,24 @@ pub struct Config {
     pub disk: DiskConfig,
     pub clock: ClockConfig,
     pub countdown: CountdownConfig,
+    pub prayer: PrayerConfig,
+    pub actions: ActionsConfig,
     /// Jarak antar modul, dalam piksel pada skala 100%.
     pub gap: i32,
+    /// Modul dirapatkan, dipindah sisi, dan dilebarkan sendiri sesuai ruang yang ada.
+    pub auto_fit: bool,
     pub drawer: DrawerConfig,
+    pub drawer2: DrawerConfig,
+    pub drawer3: DrawerConfig,
+    /// Statistik yang digabung menjadi satu modul.
+    pub system: DrawerConfig,
     pub updates: UpdateConfig,
     /// Batas peringatan per modul statistik, dalam persen atau derajat.
     pub alerts: BTreeMap<String, u32>,
     /// Letak modul yang sudah pernah digeser.
     pub positions: BTreeMap<String, Position>,
+    /// Gaya tampilan modul lain, dengan kunci dari `Module::styles`.
+    pub styles: BTreeMap<String, String>,
     /// Gaya indikator per modul statistik.
     pub looks: BTreeMap<String, Look>,
     /// Seberapa rinci dan seberapa besar tiap modul digambar.
@@ -72,15 +82,76 @@ impl Display {
     }
 }
 
-/// Id modul laci.
+/// Id modul laci yang pertama. Yang lain baru muncul saat dua modul digabung.
 pub const DRAWER: &str = "drawer";
+pub const DRAWERS: [&str; 3] = [DRAWER, "drawer2", "drawer3"];
+/// Id modul gabungan statistik.
+pub const SYSTEM: &str = "system";
+/// Modul yang bisa masuk ke gabungan statistik.
+pub const STATS: [&str; 8] = ["cpu", "ram", "gpu", "gpu_temp", "disk", "net", "fan", "battery"];
 
+pub fn is_drawer(id: &str) -> bool {
+    DRAWERS.contains(&id)
+}
+
+pub fn is_stat(id: &str) -> bool {
+    STATS.contains(&id)
+}
+
+/// Apakah `container` bisa menyimpan modul `id`.
+pub fn accepts(container: &str, id: &str) -> bool {
+    match container {
+        SYSTEM => is_stat(id),
+        _ => is_drawer(container) && !is_drawer(id),
+    }
+}
+
+/// Isi laci atau gabungan statistik.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DrawerConfig {
-    /// Modul yang disimpan di dalam laci, berurutan.
+    /// Modul di dalamnya, berurutan.
     pub items: Vec<String>,
     pub open_on_hover: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrayerConfig {
+    /// Nama kota di daftar `modules::prayer::CITIES`, atau kosong untuk mengikuti kota cuaca.
+    pub city: String,
+    /// Notifikasi saat waktunya tiba.
+    pub remind: bool,
+    /// Koreksi menit untuk semua waktu.
+    pub adjust: i32,
+}
+
+impl Default for PrayerConfig {
+    fn default() -> Self {
+        Self { city: String::new(), remind: true, adjust: 0 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionsConfig {
+    /// Id dari `modules::actions::ACTIONS`, berurutan.
+    pub items: Vec<String>,
+    /// Program, folder, atau alamat web milik pengguna.
+    pub links: Vec<Link>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Link {
+    pub name: String,
+    pub target: String,
+}
+
+impl Default for ActionsConfig {
+    fn default() -> Self {
+        Self { items: ["screenshot", "desktop", "lock"].map(String::from).to_vec(), links: Vec::new() }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -248,6 +319,14 @@ pub enum Shape {
     Line,
     Graph,
     Text,
+    /// Garis mulus yang bawahnya terisi.
+    Area,
+    /// Setengah lingkaran seperti speedometer.
+    Arc,
+    /// Deretan lampu dari hijau ke merah.
+    Segments,
+    /// Kotak yang terisi dari bawah.
+    Fill,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -311,11 +390,18 @@ impl Default for Config {
             disk: DiskConfig::default(),
             clock: ClockConfig::default(),
             countdown: CountdownConfig::default(),
+            prayer: PrayerConfig::default(),
+            actions: ActionsConfig::default(),
             gap: 4,
+            auto_fit: true,
             drawer: DrawerConfig::default(),
+            drawer2: DrawerConfig::default(),
+            drawer3: DrawerConfig::default(),
+            system: DrawerConfig::default(),
             updates: UpdateConfig::default(),
             alerts: BTreeMap::new(),
             positions: Self::default_positions(),
+            styles: BTreeMap::new(),
             looks: BTreeMap::new(),
             displays: BTreeMap::new(),
         }
@@ -423,9 +509,12 @@ impl Config {
         for display in cfg.displays.values_mut() {
             display.zoom = display.zoom.clamp(*ZOOM.start(), *ZOOM.end());
         }
-        // Laci tidak bisa berisi dirinya sendiri.
-        let mut seen = vec![DRAWER.to_string()];
-        cfg.drawer.items.retain(|m| !seen.contains(m) && { seen.push(m.clone()); true });
+        cfg.prayer.adjust = cfg.prayer.adjust.clamp(-30, 30);
+        // Tiap modul hanya boleh berada di satu tempat.
+        let mut seen: Vec<String> = Vec::new();
+        for container in Self::containers() {
+            cfg.group_mut(container).items.retain(|m| accepts(container, m) && !seen.contains(m) && { seen.push(m.clone()); true });
+        }
         let mut seen = Vec::new();
         cfg.modules.retain(|m| !seen.contains(m) && { seen.push(m.clone()); true });
         Ok(cfg)
@@ -444,7 +533,7 @@ impl Config {
             let text = format!(
                 "# Perubahan di file ini langsung dipakai begitu disimpan.\n\
                  # Lebih mudah diatur dari aplikasi Sekilas (Win+R, ketik `sekilas`).\n\
-                 # Gaya  : [looks.cpu] shape = bar | ring | line | graph | text\n\
+                 # Gaya  : [looks.cpu] shape = bar | ring | line | graph | text | area | arc | segments | fill\n\
                  #         color = \"auto\" atau \"#RRGGBB\"\n\
                  #         label = true/false, card = true/false\n\
                  # Ukuran: [displays.cpu] mode = auto | full | compact | mini, zoom = 70 sampai 125\n\n{body}"
@@ -473,35 +562,125 @@ impl Config {
     pub fn toggle(&mut self, id: &str) {
         if self.shows(id) {
             self.modules.retain(|m| m != id);
-        } else {
+            return;
+        }
+        self.show(id);
+        // Gabungan yang masih kosong langsung berisi statistik yang sedang dipakai.
+        if id == SYSTEM && self.system.items.is_empty() {
+            let mut items: Vec<&str> = STATS.into_iter().filter(|id| self.on_bar(id)).collect();
+            if items.len() < 2 {
+                items = STATS.into_iter().filter(|id| self.on_bar(id) || matches!(*id, "cpu" | "ram" | "gpu")).collect();
+            }
+            items.into_iter().for_each(|item| self.put(item, Some(SYSTEM)));
+        }
+    }
+
+    fn show(&mut self, id: &str) {
+        if !self.shows(id) {
             self.modules.push(id.into());
         }
     }
 
-    /// Apakah modul ini disimpan di laci. Kalau lacinya dimatikan, isinya kembali ke taskbar.
-    pub fn in_drawer(&self, id: &str) -> bool {
-        self.shows(DRAWER) && self.drawer.items.iter().any(|m| m == id)
+    /// Semua modul yang bisa berisi modul lain.
+    pub fn containers() -> impl Iterator<Item = &'static str> {
+        [SYSTEM].into_iter().chain(DRAWERS)
+    }
+
+    pub fn group(&self, container: &str) -> &DrawerConfig {
+        match container {
+            SYSTEM => &self.system,
+            "drawer2" => &self.drawer2,
+            "drawer3" => &self.drawer3,
+            _ => &self.drawer,
+        }
+    }
+
+    pub fn group_mut(&mut self, container: &str) -> &mut DrawerConfig {
+        match container {
+            SYSTEM => &mut self.system,
+            "drawer2" => &mut self.drawer2,
+            "drawer3" => &mut self.drawer3,
+            _ => &mut self.drawer,
+        }
+    }
+
+    /// Laci atau gabungan yang menyimpan modul ini. Kalau wadahnya dimatikan, isinya kembali
+    /// ke taskbar.
+    pub fn container(&self, id: &str) -> Option<&'static str> {
+        Self::containers().find(|c| self.shows(c) && self.group(c).items.iter().any(|m| m == id))
     }
 
     /// Apakah modul ini punya tempat sendiri di taskbar.
     pub fn on_bar(&self, id: &str) -> bool {
-        self.shows(id) && !self.in_drawer(id)
+        self.shows(id) && self.container(id).is_none()
     }
 
-    /// Memasukkan ke laci atau mengeluarkannya. Lacinya ikut dinyalakan kalau perlu.
-    pub fn set_in_drawer(&mut self, id: &str, inside: bool) {
-        if id == DRAWER {
+    /// Memindahkan modul ke sebuah wadah, atau kembali ke taskbar. Wadahnya ikut dinyalakan.
+    pub fn put(&mut self, id: &str, into: Option<&'static str>) {
+        if into.is_some_and(|c| !accepts(c, id)) {
             return;
         }
-        self.drawer.items.retain(|m| m != id);
-        if inside {
-            self.drawer.items.push(id.into());
-            for needed in [id, DRAWER] {
-                if !self.shows(needed) {
-                    self.modules.push(needed.into());
+        for container in Self::containers() {
+            self.group_mut(container).items.retain(|m| m != id);
+        }
+        if let Some(container) = into {
+            self.group_mut(container).items.push(id.into());
+            self.show(id);
+            self.show(container);
+        }
+    }
+
+    /// Menggabungkan `moved` dengan `target`: masuk ke wadahnya, menjadi gabungan statistik,
+    /// atau menjadi laci baru di tempat `target`.
+    pub fn merge(&mut self, moved: &str, target: &str) {
+        let known = |id: &str| Self::containers().find(|c| *c == id);
+        if let (true, true) = (is_drawer(moved), is_drawer(target)) {
+            // Isi laci yang diseret pindah semua, lalu lacinya hilang.
+            for item in self.group(moved).items.clone() {
+                self.put(&item, known(target));
+            }
+            self.modules.retain(|m| m != moved);
+            return;
+        }
+        for (container, item) in [(target, moved), (moved, target)] {
+            if let Some(container) = known(container).filter(|c| accepts(c, item)) {
+                let place = self.positions.get(target).copied();
+                self.put(item, Some(container));
+                if let (true, Some(place)) = (container == moved, place) {
+                    self.positions.insert(container.into(), place);
                 }
+                return;
             }
         }
+        let both_stats = is_stat(moved) && is_stat(target);
+        let free = DRAWERS.into_iter().find(|d| !self.shows(d) || self.group(d).items.is_empty());
+        let container = if both_stats && !self.shows(SYSTEM) { SYSTEM } else { free.unwrap_or(DRAWER) };
+        let container = if both_stats && self.on_bar(SYSTEM) { SYSTEM } else { container };
+        if !self.shows(container) {
+            self.group_mut(container).items.clear();
+        }
+        if let Some(place) = self.positions.get(target).copied() {
+            self.positions.insert(container.into(), place);
+        } else {
+            self.positions.remove(container);
+        }
+        self.put(target, Some(container));
+        self.put(moved, Some(container));
+    }
+
+    /// Mengembalikan semua isi wadah ke taskbar.
+    pub fn dissolve(&mut self, container: &str) {
+        let place = self.positions.get(container).copied();
+        for item in std::mem::take(&mut self.group_mut(container).items) {
+            if let Some(place) = place {
+                self.positions.insert(item, place);
+            }
+        }
+        self.modules.retain(|m| m != container);
+    }
+
+    pub fn style(&self, id: &str) -> &str {
+        self.styles.get(id).map_or("", String::as_str)
     }
 
     pub fn look(&self, id: &str) -> Look {
@@ -588,14 +767,72 @@ mod tests {
     #[test]
     fn switching_the_drawer_off_returns_its_modules() {
         let mut cfg = Config { modules: vec!["cpu".into()], ..Config::default() };
-        cfg.set_in_drawer("cpu", true);
-        cfg.set_in_drawer(DRAWER, true);
+        cfg.put("cpu", Some(DRAWER));
+        cfg.put(DRAWER, Some(DRAWER));
         assert_eq!(cfg.drawer.items, ["cpu"]);
         assert!(cfg.on_bar(DRAWER) && !cfg.on_bar("cpu"));
         cfg.toggle(DRAWER);
         assert!(cfg.on_bar("cpu"));
-        cfg.set_in_drawer("cpu", false);
+        cfg.put("cpu", None);
         assert!(cfg.drawer.items.is_empty() && cfg.on_bar("cpu"));
+    }
+
+    fn merging(ids: &[&str]) -> Config {
+        Config { modules: ids.iter().map(|id| id.to_string()).collect(), ..Config::default() }
+    }
+
+    #[test]
+    fn merging_stats_makes_one_system_module() {
+        let mut cfg = merging(&["cpu", "ram", "gpu", "media"]);
+        cfg.positions.insert("cpu".into(), Position { side: Side::Left, offset: 70, attached: None });
+        cfg.merge("ram", "cpu");
+        assert_eq!(cfg.system.items, ["cpu", "ram"]);
+        assert_eq!(cfg.positions[SYSTEM].offset, 70);
+        assert!(cfg.on_bar(SYSTEM) && !cfg.on_bar("cpu") && cfg.on_bar("gpu"));
+        cfg.merge("gpu", SYSTEM);
+        assert_eq!(cfg.system.items, ["cpu", "ram", "gpu"]);
+        // Gabungan statistik sendiri bisa masuk laci bersama modul lain.
+        cfg.merge(SYSTEM, "media");
+        assert_eq!(cfg.drawer.items, ["media", SYSTEM]);
+        assert_eq!(cfg.modules.iter().filter(|id| cfg.on_bar(id)).collect::<Vec<_>>(), [DRAWER]);
+        cfg.dissolve(DRAWER);
+        cfg.dissolve(SYSTEM);
+        assert!(["cpu", "ram", "gpu", "media"].iter().all(|id| cfg.on_bar(id)) && !cfg.shows(DRAWER));
+    }
+
+    #[test]
+    fn merging_other_modules_makes_drawers() {
+        let mut cfg = merging(&["media", "todo", "clock", "weather", "cpu"]);
+        cfg.merge("todo", "media");
+        cfg.merge("weather", "clock");
+        assert_eq!((cfg.container("todo"), cfg.container("weather")), (Some(DRAWER), Some("drawer2")));
+        cfg.merge("cpu", "drawer2");
+        cfg.merge("drawer2", DRAWER);
+        assert_eq!(cfg.drawer.items, ["media", "todo", "clock", "weather", "cpu"]);
+        assert!(!cfg.shows("drawer2"));
+        // Laci yang diseret ke atas modul biasa menelan modul itu.
+        cfg.put("cpu", None);
+        cfg.merge(DRAWER, "cpu");
+        assert!(cfg.container("cpu") == Some(DRAWER) && cfg.on_bar(DRAWER));
+    }
+
+    #[test]
+    fn turning_the_system_module_on_collects_visible_stats() {
+        let mut cfg = merging(&["cpu", "disk", "media"]);
+        cfg.toggle(SYSTEM);
+        assert_eq!(cfg.system.items, ["cpu", "disk"]);
+        cfg.toggle(SYSTEM);
+        assert!(cfg.on_bar("cpu"));
+        let mut cfg = merging(&["media"]);
+        cfg.toggle(SYSTEM);
+        assert_eq!(cfg.system.items, ["cpu", "ram", "gpu"]);
+        assert!(cfg.shows("ram") && !cfg.on_bar("ram"));
+    }
+
+    #[test]
+    fn a_module_lives_in_one_place_only() {
+        let cfg = Config::parse("modules = [\"drawer\", \"system\"]\n[system]\nitems = [\"cpu\", \"media\"]\n[drawer]\nitems = [\"cpu\", \"drawer2\", \"media\"]\n").unwrap();
+        assert_eq!((cfg.system.items, cfg.drawer.items), (vec!["cpu".to_string()], vec!["media".to_string()]));
     }
 
     #[test]

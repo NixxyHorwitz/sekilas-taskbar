@@ -18,6 +18,20 @@ const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("Sekilas");
 const TRAY_ID: u32 = 1;
 
+/// Teks dari penampung berukuran tetap. Isinya berakhir di nol pertama: Windows kadang
+/// meninggalkan sisa memori di belakangnya.
+pub fn fixed_text(units: &[u16]) -> String {
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
+/// Pengguna tidak mematikan efek animasi di setelan Windows.
+pub fn animations() -> bool {
+    let mut on = BOOL(1);
+    let _ = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut on).cast()), Default::default()) };
+    on.as_bool()
+}
+
 /// Pesan yang dikirim ikon tray ke window utama.
 pub const WM_TRAY: u32 = WM_APP + 1;
 /// Dikirim thread latar saat ada data baru untuk ditampilkan.
