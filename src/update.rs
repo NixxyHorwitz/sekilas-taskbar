@@ -27,6 +27,14 @@ pub struct Release {
     sha256: String,
 }
 
+#[cfg(test)]
+impl Release {
+    pub fn sample() -> Self {
+        let notes = ["Menu klik kanan sendiri: semua pilihan langsung terlihat tanpa submenu", "Pop-up lagu yang lebih ringkas"];
+        Self { version: "9.9.9".into(), notes: notes.map(String::from).into(), path: String::new(), sha256: String::new() }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Stage {
     #[default]

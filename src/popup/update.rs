@@ -22,7 +22,7 @@ const SKIP: u32 = 3;
 
 #[derive(Default)]
 pub struct UpdatePanel {
-    stage: Stage,
+    pub(super) stage: Stage,
 }
 
 impl UpdatePanel {
@@ -109,6 +109,10 @@ impl Panel for UpdatePanel {
             SKIP => Response::Run { command: Command::SkipUpdate, close: true },
             _ => Response::Close,
         }
+    }
+
+    fn stays(&self) -> bool {
+        true
     }
 
     fn refresh(&mut self, _modules: &[Box<dyn Module>], _cfg: &Config) -> bool {

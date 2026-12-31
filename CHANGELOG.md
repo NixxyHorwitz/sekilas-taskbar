@@ -2,6 +2,11 @@
 
 Versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## 2.2.1
+
+- Tawaran pembaruan tetap terbuka sampai dijawab, tidak lagi tertutup sendiri
+- Notifikasi memakai logo Sekilas
+
 ## 2.2.0
 
 - Logo baru, dan warna aplikasi yang mengikutinya

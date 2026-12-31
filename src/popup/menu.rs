@@ -495,29 +495,40 @@ mod tests {
         assert!(matches!(menu.items.last(), Some(Item::Buttons(_))));
     }
 
+    fn save(panel: &mut dyn Panel, light: bool, name: &str) {
+        let theme = Theme::new(96, light);
+        let back = if light { 0xFFFBFBFD } else { 0xFF1D1E24 };
+        let size = panel.size(&theme);
+        let (w, h) = (size.0 as i32, size.1 as i32);
+        let mut canvas = crate::canvas::Canvas::new(w, h).unwrap();
+        let frame = Area::new(0.0, 0.0, size.0, size.1);
+        canvas.fill(frame, 0.0, back);
+        let mut p = Painter { canvas: &mut canvas, theme: &theme, hover: Some(2), hits: Vec::new(), clip: None };
+        panel.paint(&mut p, frame);
+        let mut bmp = b"BM".to_vec();
+        for value in [54 + w * h * 4, 0, 54, 40, w, -h, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
+            bmp.extend(value.to_le_bytes());
+        }
+        bmp.extend(canvas.pixels().into_iter().flat_map(u32::to_le_bytes));
+        let file = format!("menu-{}-{}.bmp", if light { "terang" } else { "gelap" }, name.replace(['&', ' '], ""));
+        std::fs::write(std::env::temp_dir().join(file), bmp).unwrap();
+    }
+
     /// Menggambar semua menu ke folder sementara: `cargo test menu_sheet -- --ignored`.
     #[test]
     #[ignore]
     fn menu_sheet() {
         for light in [false, true] {
-            all_menus(&Config::default(), |name, menu| {
-                let theme = Theme::new(96, light);
-                let back = if light { 0xFFFBFBFD } else { 0xFF1D1E24 };
-                let size = menu.size(&theme);
-                let (w, h) = (size.0 as i32, size.1 as i32);
-                let mut canvas = crate::canvas::Canvas::new(w, h).unwrap();
-                let frame = Area::new(0.0, 0.0, size.0, size.1);
-                canvas.fill(frame, 0.0, back);
-                let mut p = Painter { canvas: &mut canvas, theme: &theme, hover: Some(2), hits: Vec::new(), clip: None };
-                menu.paint(&mut p, frame);
-                let mut bmp = b"BM".to_vec();
-                for value in [54 + w * h * 4, 0, 54, 40, w, -h, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
-                    bmp.extend(value.to_le_bytes());
-                }
-                bmp.extend(canvas.pixels().into_iter().flat_map(u32::to_le_bytes));
-                let file = format!("menu-{}-{}.bmp", if light { "terang" } else { "gelap" }, name.replace(['&', ' '], ""));
-                std::fs::write(std::env::temp_dir().join(file), bmp).unwrap();
-            });
+            all_menus(&Config::default(), |name, menu| save(menu, light, name));
+            let release = update::Release::sample();
+            let stages = [
+                update::Stage::Available(release.clone()),
+                update::Stage::Downloading(release.clone(), 62),
+                update::Stage::Failed(Some(release), "Unduhan terputus".into()),
+            ];
+            for (n, stage) in stages.into_iter().enumerate() {
+                save(&mut crate::popup::update::UpdatePanel { stage }, light, &format!("Pembaruan{n}"));
+            }
         }
     }
 }

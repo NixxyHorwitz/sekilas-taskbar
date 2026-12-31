@@ -66,6 +66,10 @@ pub trait Panel {
     fn spin(&self) -> Option<f32> {
         None
     }
+    /// Tetap terbuka sampai dijawab, walaupun Windows tidak memberinya fokus.
+    fn stays(&self) -> bool {
+        false
+    }
     /// Modul yang digambar di bagian `action`, untuk menu klik kanan.
     fn module_at(&self, _action: u32) -> Option<usize> {
         None
@@ -178,6 +182,12 @@ pub fn ease(start: Instant, length: Duration) -> f32 {
 }
 
 impl Popup {
+    /// Mencatat apakah Windows memberi fokus. Tanpa fokus, pop-up biasa ditutup saat mouse menjauh.
+    pub fn pin(&mut self, focused: bool) {
+        self.focused = focused;
+        self.pinned = focused || self.panel.stays();
+    }
+
     pub fn new(hwnd: HWND, slot: usize, pinned: bool, panel: Box<dyn Panel>) -> Option<Self> {
         let canvas = Canvas::new(8, 8)?;
         Some(Self {

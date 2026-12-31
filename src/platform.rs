@@ -174,13 +174,21 @@ pub fn add_tray_icon(owner: HWND) {
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     data.uCallbackMessage = WM_TRAY;
     copy_text(&mut data.szTip, "Sekilas");
+    data.hIcon = app_icon(SM_CXSMICON);
     unsafe {
-        // Ikon nomor 1 yang ditanam oleh build.rs.
-        let module = GetModuleHandleW(None).unwrap_or_default();
-        let size = GetSystemMetrics(SM_CXSMICON);
-        let icon = LoadImageW(module, PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_SHARED);
-        data.hIcon = HICON(icon.unwrap_or_default().0);
         let _ = Shell_NotifyIconW(NIM_ADD, &data);
+        // Shell menyimpan salinannya sendiri.
+        let _ = DestroyIcon(data.hIcon);
+    }
+}
+
+/// Ikon nomor 1 yang ditanam oleh build.rs. Pemanggil yang membuangnya.
+fn app_icon(metric: SYSTEM_METRICS_INDEX) -> HICON {
+    unsafe {
+        let module = GetModuleHandleW(None).unwrap_or_default();
+        let size = GetSystemMetrics(metric);
+        let icon = LoadImageW(module, PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR);
+        HICON(icon.unwrap_or_default().0)
     }
 }
 
@@ -191,8 +199,15 @@ pub fn remove_tray_icon(owner: HWND) {
 pub fn notify(owner: HWND, title: &str, body: &str, silent: bool) {
     let mut data = tray_data(owner);
     data.uFlags = NIF_INFO;
-    data.dwInfoFlags = if silent { NIIF_INFO | NIIF_NOSOUND } else { NIIF_INFO };
+    data.hBalloonIcon = app_icon(SM_CXICON);
+    data.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+    if silent {
+        data.dwInfoFlags |= NIIF_NOSOUND;
+    }
     copy_text(&mut data.szInfoTitle, title);
     copy_text(&mut data.szInfo, body);
-    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        let _ = DestroyIcon(data.hBalloonIcon);
+    }
 }

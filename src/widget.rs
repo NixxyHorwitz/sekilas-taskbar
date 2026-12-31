@@ -420,9 +420,7 @@ impl App {
             let _ = ShowWindow(popup.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(popup.hwnd);
             let _ = SetFocus(popup.hwnd);
-            // Windows bisa menolak memberi fokus. Kalau begitu, tutup saat mouse menjauh.
-            popup.focused = GetForegroundWindow() == popup.hwnd;
-            popup.pinned = popup.focused;
+            popup.pin(GetForegroundWindow() == popup.hwnd);
         }
     }
 
