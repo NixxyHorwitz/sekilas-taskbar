@@ -62,7 +62,7 @@ File exe-nya belum ditandatangani, jadi Windows SmartScreen mungkin bertanya saa
 - **Cuaca yang hidup.** Hujan, angin, awan, petir, dan bintang bergerak di pop-up sesuai cuacanya, dan ikon di taskbar ikut bergerak. Berhenti sendiri saat ada layar penuh atau penghemat baterai menyala.
 - **Warna bebas.** Setiap warna di setiap modul bisa diganti, satu per satu atau sekaligus.
 - **Cuaca sampai kecamatan.** Cari nama kota atau kecamatan, atau tempel koordinat dari Google Maps.
-- **Pembaruan.** Sekilas memberi tahu saat ada versi baru. Tidak ada yang dipasang tanpa persetujuan.
+- **Pembaruan.** Sekilas memberi tahu saat ada versi baru. Tidak ada yang dipasang tanpa persetujuan. Setelah diperbarui, fitur barunya ditandai titik oranye di aplikasi pengaturan.
 
 ## Aplikasi pengaturan
 
@@ -142,7 +142,7 @@ Hasilnya di `target/release/sekilas.exe`. Visual Studio tidak diperlukan. Bebera
 
 Menambah modul: buat `src/modules/nama.rs` yang mengimplementasikan trait `Module`, daftarkan di `IDS` dan `all()` dalam `src/modules/mod.rs`, isi ikonnya di `glyph()`, lalu penjelasannya di `about()` dalam `src/settings/mod.rs`. `view()` harus mengisi ketiga tingkat `Detail`, makin ringkas makin sempit. Pekerjaan lambat harus di thread sendiri, karena thread UI widget tersambung ke taskbar.
 
-Merilis: naikkan versi di `Cargo.toml`, tulis perubahannya di `CHANGELOG.md`, lalu dorong tag `vX.Y.Z`. GitHub Actions mengetes, membangun, dan menerbitkannya.
+Merilis: naikkan versi di `Cargo.toml`, tulis perubahannya di `CHANGELOG.md`, tambahkan fitur barunya ke `NEWS` di `src/news.rs` supaya diberi titik, lalu dorong tag `vX.Y.Z`. GitHub Actions mengetes, membangun, dan menerbitkannya.
 
 </details>
 

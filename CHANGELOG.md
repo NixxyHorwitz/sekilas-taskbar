@@ -2,6 +2,10 @@
 
 Versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## 2.5.1
+
+- Penanda fitur baru: setelah diperbarui, halaman yang ada barunya diberi titik oranye di aplikasi pengaturan, lengkap dengan daftar "Yang baru" di Beranda. Titiknya hilang setelah halamannya dibuka
+
 ## 2.5.0
 
 - Modul baru: rak file. Seret file, folder, foto dari web, tautan, atau teks ke modulnya, lalu lempar lagi ke aplikasi lain. Foto dari web tidak perlu diunduh dulu, dan WebP atau AVIF diubah menjadi PNG supaya bisa dibuka di mana saja

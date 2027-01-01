@@ -253,9 +253,25 @@ pub fn row(ui: &mut Ui, title: &str, detail: &str, control: impl FnOnce(&mut Ui)
     });
 }
 
+/// Judul bagian, dengan titik kalau isinya baru.
 pub fn section(ui: &mut Ui, title: &str) {
     ui.add_space(10.0);
-    ui.label(egui::RichText::new(title).font(strong(14.0)));
+    let label = ui.label(egui::RichText::new(title).font(strong(14.0)));
+    if ui.data(|d| d.get_temp::<Vec<&'static str>>(fresh_id())).is_some_and(|fresh| fresh.contains(&title)) {
+        ui.painter().circle_filled(label.rect.right_center() + vec2(10.0, 1.0), 3.5, FRESH);
+    }
+}
+
+/// Warna titik untuk fitur baru.
+pub const FRESH: Color32 = rgb(0xFF8A3D);
+
+fn fresh_id() -> egui::Id {
+    egui::Id::new("bagian-baru")
+}
+
+/// Judul bagian yang diberi titik mulai sekarang.
+pub fn mark_fresh(ctx: &egui::Context, sections: Vec<&'static str>) {
+    ctx.data_mut(|d| d.insert_temp(fresh_id(), sections));
 }
 
 pub fn note(ui: &mut Ui, message: &str) {

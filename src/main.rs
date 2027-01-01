@@ -17,6 +17,7 @@ mod lineup;
 mod lyrics;
 mod marks;
 mod modules;
+mod news;
 mod paint;
 mod platform;
 mod popup;

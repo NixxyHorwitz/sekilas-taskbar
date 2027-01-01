@@ -10,6 +10,7 @@ mod style;
 
 use crate::config::{Config, DRAWERS, SYSTEM, modified};
 use crate::modules::{self, Detail, Element, Module, glyph};
+use crate::news::{self, News};
 use crate::platform;
 use crate::store::{History, Notebook};
 use crate::taskbar::{self, Taskbar};
@@ -74,6 +75,9 @@ struct App {
     confirm_reset: bool,
     /// Folder proyek yang sedang dipilih di jendela Windows.
     picked: Option<std::sync::mpsc::Receiver<String>>,
+    /// Yang baru di halaman yang sedang dibuka, dan halaman mana itu.
+    fresh: Vec<&'static News>,
+    read: Option<Page>,
     /// Halaman baru saja diganti, jadi mulai lagi dari atas.
     to_top: bool,
 }
@@ -153,6 +157,8 @@ impl App {
             logo,
             confirm_reset: false,
             picked: None,
+            fresh: Vec::new(),
+            read: None,
             to_top: true,
         };
         // Membuka Sekilas dari Start berarti pengguna ingin widgetnya tampil juga.
@@ -323,11 +329,36 @@ impl App {
         let glyph_ink = if here { p.accent } else { p.dim };
         ui.painter().text(rect.left_center() + vec2(21.0, 0.0), Align2::CENTER_CENTER, glyph, icon(15.0), glyph_ink);
         ui.painter().text(rect.left_center() + vec2(38.0, 0.0), Align2::LEFT_CENTER, label, text(13.5), ink);
+        let key = self.key(page);
+        if news::unseen(&self.cfg.news).iter().any(|n| Some(n.page) == key) {
+            let dot = rect.left_center() + vec2(29.0, -7.0);
+            ui.painter().circle_filled(dot, 5.0, if here { p.card } else { p.side });
+            ui.painter().circle_filled(dot, 3.5, style::FRESH);
+            response.clone().on_hover_text("Ada yang baru di sini");
+        }
         if shown == Some(true) {
             ui.painter().circle_filled(rect.right_center() - vec2(13.0, 0.0), 3.0, p.good);
         }
         if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             self.go(page);
+        }
+    }
+
+    /// Nama halaman di daftar fitur baru.
+    fn key(&self, page: Page) -> Option<&'static str> {
+        match page {
+            Page::Home => None,
+            Page::Look => Some(news::LOOK),
+            Page::General => Some(news::GENERAL),
+            Page::Module(index) => Some(self.modules[index].id()),
+        }
+    }
+
+    fn page_of(&self, key: &str) -> Option<Page> {
+        match key {
+            news::LOOK => Some(Page::Look),
+            news::GENERAL => Some(Page::General),
+            id => self.modules.iter().position(|m| m.id() == id).map(Page::Module),
         }
     }
 
@@ -365,6 +396,12 @@ impl eframe::App for App {
         let spin = self.modules.iter().flat_map(|m| m.view(&self.cfg, Detail::Full)).find_map(|e| e.spin());
         self.previews.turn = (self.previews.turn + spin.unwrap_or(0.0) * elapsed).fract();
 
+        if self.read != Some(self.page) {
+            self.read = Some(self.page);
+            self.fresh = self.key(self.page).map_or(Vec::new(), |key| news::read(&mut self.cfg.news, key));
+            style::mark_fresh(ctx, self.fresh.iter().map(|n| n.section).collect());
+        }
+
         let p = Palette::new(ctx.style().visuals.dark_mode);
         egui::SidePanel::left("menu")
             .exact_width(212.0)
@@ -389,6 +426,7 @@ impl eframe::App for App {
                 area.min.y += 22.0;
                 ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
                     self.banner(ui);
+                    self.news_note(ui);
                     match self.page {
                         Page::Home => self.home_page(ui),
                         Page::Look => self.look_page(ui),

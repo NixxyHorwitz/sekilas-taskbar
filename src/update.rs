@@ -100,7 +100,7 @@ fn parse(json: &[u8]) -> Option<Release> {
 }
 
 /// Apakah versi `a` lebih baru dari `b`. Versi yang tidak bisa dibaca dianggap tidak lebih baru.
-fn newer(a: &str, b: &str) -> bool {
+pub fn newer(a: &str, b: &str) -> bool {
     let parts = |v: &str| v.split('.').map(|p| p.parse::<u32>().ok()).collect::<Option<Vec<_>>>();
     matches!((parts(a), parts(b)), (Some(a), Some(b)) if a > b)
 }

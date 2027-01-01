@@ -36,6 +36,8 @@ pub struct Config {
     pub shelf: ShelfConfig,
     pub smart: SmartConfig,
     pub saver: SaverConfig,
+    #[serde(default = "NewsConfig::before")]
+    pub news: NewsConfig,
     /// Jarak antar modul, dalam piksel pada skala 100%.
     pub gap: i32,
     /// Modul dirapatkan, dipindah sisi, dan dilebarkan sendiri sesuai ruang yang ada.
@@ -420,6 +422,29 @@ impl Default for ShelfConfig {
     }
 }
 
+/// Fitur baru mana yang sudah dilihat pengguna.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NewsConfig {
+    /// Semua yang dirilis sampai versi ini dianggap sudah dilihat.
+    pub since: String,
+    /// Yang lebih baru tapi sudah dibuka, dari `news::read`.
+    pub seen: Vec<String>,
+}
+
+impl Default for NewsConfig {
+    fn default() -> Self {
+        Self { since: env!("CARGO_PKG_VERSION").into(), seen: Vec::new() }
+    }
+}
+
+impl NewsConfig {
+    /// Untuk setelan dari versi yang belum mencatatnya.
+    fn before() -> Self {
+        Self { since: "2.4.0".into(), ..Self::default() }
+    }
+}
+
 /// Modul yang bisa dijaga Modul Pintar.
 pub const WATCHABLE: [&str; 12] =
     ["media", "pomodoro", "todo", "stopwatch", "shelf", "battery", "privacy", "weather", "work", "guard", "prayer", "quake"];
@@ -603,6 +628,7 @@ impl Default for Config {
             shelf: ShelfConfig::default(),
             smart: SmartConfig::default(),
             saver: SaverConfig::default(),
+            news: NewsConfig::default(),
             gap: 4,
             auto_fit: true,
             drawer: DrawerConfig::default(),

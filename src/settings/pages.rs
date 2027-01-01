@@ -19,7 +19,7 @@ use crate::sound::{self, Event};
 use crate::store::{Task, date_text, long_date, now, parse_date, today, weekday};
 use crate::popup::menu::MODES;
 use crate::work::journal;
-use crate::{install, platform, update};
+use crate::{install, news, platform, update};
 use eframe::egui::{self, Align, Align2, Color32, ComboBox, Layout, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, pos2, vec2};
 use std::sync::mpsc::{Receiver, channel};
 
@@ -160,6 +160,63 @@ impl App {
         ui.painter().image(texture.id(), snapped, whole, Color32::WHITE);
     }
 
+    /// Semua fitur baru yang belum dilihat, di Beranda.
+    fn news_list(&mut self, ui: &mut Ui) {
+        let unseen = news::unseen(&self.cfg.news);
+        if unseen.is_empty() {
+            return;
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Yang baru").font(strong(14.0)));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, "Tandai sudah dilihat") {
+                    news::read_all(&mut self.cfg.news);
+                }
+            });
+        });
+        let mut chosen = None;
+        card(ui, |ui| {
+            for (k, news) in unseen.iter().enumerate() {
+                let Some(page) = self.page_of(news.page) else { continue };
+                let name = match page {
+                    Page::Module(index) => self.modules[index].name(),
+                    Page::Look => "Tampilan",
+                    _ => "Umum",
+                };
+                let title = if news.section.is_empty() { name.to_string() } else { format!("{name}: {}", news.section) };
+                row(ui, &title, news.text, |ui| {
+                    if ui.push_id(k, |ui| button(ui, "Lihat")).inner {
+                        chosen = Some(page);
+                    }
+                });
+            }
+        });
+        if let Some(page) = chosen {
+            self.go(page);
+        }
+    }
+
+    /// Penjelasan singkat di halaman yang baru pertama kali dibuka sejak diperbarui.
+    pub fn news_note(&mut self, ui: &mut Ui) {
+        if self.fresh.is_empty() {
+            return;
+        }
+        egui::Frame::new().fill(style::FRESH.gamma_multiply(0.14)).corner_radius(8).inner_margin(12).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for news in &self.fresh {
+                ui.horizontal(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(vec2(9.0, 16.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3.5, style::FRESH);
+                    let title = if news.section.is_empty() { String::new() } else { format!("{}. ", news.section) };
+                    ui.add(egui::Label::new(egui::RichText::new(format!("{title}{}", news.text)).font(text(13.0))).wrap());
+                });
+            }
+        });
+        ui.add_space(6.0);
+    }
+
     pub fn home_page(&mut self, ui: &mut Ui) {
         let p = Palette::of(ui);
         heading(ui, "Beranda", "Atur apa saja yang tampil di taskbar.");
@@ -179,6 +236,8 @@ impl App {
                 ui.label(egui::RichText::new(word).font(strong(13.5)).color(ink));
             });
         });
+
+        self.news_list(ui);
 
         section(ui, "Peta taskbar");
         note(ui, "Seret modul untuk memindahkannya. Tahan di atas modul lain untuk menggabungkan keduanya: statistik jadi satu modul Sistem, yang lain jadi laci.");
@@ -387,7 +446,7 @@ impl App {
                     return;
                 }
                 if ui.button(egui::RichText::new("Ya, kembalikan").color(p.bad)).clicked() {
-                    self.cfg = Config { enabled: self.cfg.enabled, ..Config::default() };
+                    self.cfg = Config { enabled: self.cfg.enabled, news: self.cfg.news.clone(), ..Config::default() };
                     self.confirm_reset = false;
                 }
                 if button(ui, "Batal") {
