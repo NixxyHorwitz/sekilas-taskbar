@@ -52,7 +52,7 @@ pub fn summary(clip: &Clip) -> String {
 
 impl Clipboard {
     pub fn records(cfg: &Config) -> bool {
-        cfg.clipboard.record && (cfg.shows(ID) || cfg.clipboard.background)
+        cfg.clipboard.record && (cfg.runs(ID) || cfg.clipboard.background)
     }
 
     fn switch(&mut self, on: bool, cfg: &ClipboardConfig) {

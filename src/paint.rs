@@ -6,6 +6,7 @@
 use crate::canvas::Canvas;
 use crate::config::{Config, is_stat};
 use crate::modules::actions;
+use crate::popup::work;
 use crate::render::Theme;
 use crate::sky;
 
@@ -82,6 +83,18 @@ pub fn roles(id: &str) -> Vec<Role> {
             list.push(role("sedang", "M 4 sampai 5", &[(0xC98A1B, 0)]));
             list.push(role("kuat", "M 5 sampai 6", &[(0xD9622B, 0)]));
             list.push(role("besar", "M 6 ke atas", &[(0xC8372D, 0)]));
+        }
+        "work" => {
+            list.push(accent(&[]));
+            list.push(role("kerja", "Sedang bekerja", &[(0x1F9D72, 0)]));
+            list.push(role("santai", "Tidak merekam", &[(0x5B6472, 0)]));
+            let apps = ["Aplikasi ke-1", "Aplikasi ke-2", "Aplikasi ke-3", "Aplikasi ke-4", "Aplikasi ke-5"];
+            let keys = ["app1", "app2", "app3", "app4", "app5"];
+            list.extend(keys.iter().zip(apps).zip(work::COLORS).map(|((key, name), color)| role(key, name, &[(color & 0xFF_FFFF, 0)])));
+        }
+        "shelf" => {
+            list.push(accent(&[]));
+            list.push(role("rak", "Rak", &[(0xE07B1A, 0)]));
         }
         "mic" => {
             list.push(accent(&[]));

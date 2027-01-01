@@ -324,9 +324,9 @@ impl Module for Volume {
     }
 
     fn tick(&mut self, cfg: &Config) -> Option<Notice> {
-        if self.worker.is_none() && cfg.shows(self.id()) {
+        if self.worker.is_none() && cfg.runs(self.id()) {
             self.worker = Some(Worker::start(eRender));
-        } else if !cfg.shows(self.id()) {
+        } else if !cfg.runs(self.id()) {
             self.worker = None;
         }
         None
@@ -406,9 +406,9 @@ impl Module for Mic {
     }
 
     fn tick(&mut self, cfg: &Config) -> Option<Notice> {
-        if self.worker.is_none() && cfg.shows(self.id()) {
+        if self.worker.is_none() && cfg.runs(self.id()) {
             self.worker = Some(Worker::start(eCapture));
-        } else if !cfg.shows(self.id()) {
+        } else if !cfg.runs(self.id()) {
             self.worker = None;
         }
         None

@@ -26,7 +26,8 @@ const PER_ROW: u32 = 4;
 const OPEN: u32 = 0;
 const EDIT: u32 = 1;
 const REMOVE: u32 = 2;
-const COPY: u32 = 3;
+/// Menyalin catatan, atau memilih tugas yang sedang difokuskan.
+const SIDE: u32 = 3;
 
 // Ukuran pada skala 100%.
 const WIDTH: f32 = 280.0;
@@ -149,6 +150,8 @@ impl TodoPanel {
             book.add_written(text, now);
         }
         book.tasks[2].set_due(Some((now - 200, Repeat::Never)));
+        book.focus_on(1);
+        book.credit(6000, 4);
         let mut panel = Self::with(book);
         "senin jam 10 rapat tim".chars().for_each(|c| panel.typed(c));
         panel
@@ -190,10 +193,19 @@ impl TodoPanel {
         theme.px(WIDTH - 2.0 * PAD - left - right)
     }
 
+    /// Waktu fokus yang tercatat di tugas ini.
+    fn focus_text(task: &Task) -> Option<String> {
+        match (task.active, task.focus_label()) {
+            (true, Some(time)) => Some(format!("Difokuskan · {time}")),
+            (true, None) => Some("Difokuskan".into()),
+            (false, time) => time,
+        }
+    }
+
     fn heights(&self, theme: &Theme) -> Vec<f32> {
         let width = self.text_width(theme);
         let height = |text| theme.paragraph_height(Face::Text, TEXT_SIZE, text, width) + theme.px(2.0 * ROW_PAD + 2.0);
-        let timed = |row: usize| !self.notes && self.book.tasks[row].due().is_some();
+        let timed = |row: usize| !self.notes && (self.book.tasks[row].due().is_some() || Self::focus_text(&self.book.tasks[row]).is_some());
         let due = |row| if timed(row) { theme.px(DUE) } else { 0.0 };
         self.rows().into_iter().enumerate().map(|(row, text)| (height(text) + due(row)).ceil()).collect()
     }
@@ -272,7 +284,8 @@ impl TodoPanel {
                 self.ticked = Some(id);
                 self.stop_editing();
             }
-            (COPY, _) => platform::set_clipboard(self.rows()[row]),
+            (SIDE, true) => platform::set_clipboard(self.rows()[row]),
+            (SIDE, false) => self.book.focus_on(row),
             (REMOVE, notes) => {
                 self.ids.remove(row);
                 self.removed = Some(if notes {
@@ -413,6 +426,8 @@ impl TodoPanel {
         let area = Area::new(left, a.y + p.px(ROW_PAD), self.text_width(theme), a.h - p.px(ROW_PAD));
         let ink = theme.ink((0xEC as f32 - 0x84 as f32 * filled) as u32);
         p.canvas.paragraph(theme.font(Face::Text, TEXT_SIZE), &text, area, fade(ink));
+        let focus = if self.notes { None } else { Self::focus_text(&self.book.tasks[row]) };
+        let mut x = left;
         if let Some(due) = due {
             let now = now();
             let late = !done && due < now;
@@ -425,6 +440,13 @@ impl TodoPanel {
             p.icon('\u{EA8F}', 9.0, Area { w: p.px(10.0), ..line }, fade(ink));
             let label = due_label(due, self.book.tasks[row].repeat, now);
             p.text((Face::Text, 11.0), &label, Area { x: line.x + p.px(15.0), w: line.w - p.px(15.0), ..line }, fade(ink), DT_LEFT);
+            x += p.px(26.0) + theme.measure(Face::Text, 11.0, &label);
+        }
+        if let Some(focus) = focus {
+            let ink = if self.book.tasks[row].active { p.accent() } else { theme.ink(if done { 0x58 } else { 0x98 }) };
+            let line = Area::new(x, a.y + a.h - p.px(DUE + 4.0), left + area.w - x, p.px(DUE));
+            p.icon('\u{E916}', 9.0, Area { w: p.px(10.0), ..line }, fade(ink));
+            p.text((Face::Text, 11.0), &focus, Area { x: line.x + p.px(15.0), w: line.w - p.px(15.0), ..line }, fade(ink), DT_LEFT);
         }
         if filled > 0.0 {
             // Tugas yang dilipat cukup diredupkan, karena coretan satu garis akan meleset.
@@ -437,8 +459,8 @@ impl TodoPanel {
         }
         if hover {
             let mut buttons = vec![('\u{E74D}', REMOVE), ('\u{E70F}', EDIT)];
-            if self.notes {
-                buttons.push(('\u{E8C8}', COPY));
+            if self.notes || !done {
+                buttons.push((if self.notes { '\u{E8C8}' } else { '\u{E916}' }, SIDE));
             }
             let size = 23.0;
             let width = p.px(size * buttons.len() as f32 + 4.0);

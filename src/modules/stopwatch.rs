@@ -96,6 +96,14 @@ impl Module for Stopwatch {
         elements
     }
 
+    fn rank(&self, cfg: &Config) -> u8 {
+        match (self.started.is_some(), self.resting(cfg)) {
+            (true, _) => 55,
+            (_, false) => 16,
+            _ => 0,
+        }
+    }
+
     fn styles(&self) -> &'static [Style] {
         STYLES
     }

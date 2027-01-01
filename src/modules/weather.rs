@@ -391,7 +391,7 @@ impl Module for Weather {
     fn view(&self, cfg: &Config, detail: Detail) -> Vec<Element> {
         let message = |top: &str, bottom: &str| (Sky::Unknown, false, top.to_string(), bottom.to_string());
         let style = self.style(cfg);
-        let moves = cfg.weather.animate && platform::animations() && !platform::saves_power();
+        let moves = cfg.weather.animate && platform::animations() && !platform::still();
         let mut report = None;
         let (sky, night, mut top, mut bottom) = if cfg.weather.city.is_empty() {
             message("Cuaca", "Klik, pilih kota")
@@ -453,12 +453,20 @@ impl Module for Weather {
         }
     }
 
+    fn rank(&self, _cfg: &Config) -> u8 {
+        let State::Ready(report) = &*self.state.lock().unwrap() else { return 0 };
+        match report.rain.outlook(universal()) {
+            Outlook::Starts(minutes) if minutes <= SOON => 80,
+            _ => 10,
+        }
+    }
+
     fn styles(&self) -> &'static [Style] {
         STYLES
     }
 
     fn tick(&mut self, cfg: &Config) -> Option<Notice> {
-        let wanted = Place::wanted(&cfg.weather).filter(|_| cfg.shows(self.id()));
+        let wanted = Place::wanted(&cfg.weather).filter(|_| cfg.runs(self.id()));
         if *self.asked.lock().unwrap() != wanted {
             self.asked.lock().unwrap().clone_from(&wanted);
             *self.state.lock().unwrap() = State::Loading;

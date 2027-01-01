@@ -26,18 +26,24 @@ pub mod pomodoro;
 pub mod prayer;
 pub mod privacy;
 pub mod quake;
+pub mod shelf;
+pub mod smart;
 pub mod stats;
 pub mod stopwatch;
 pub mod system;
 mod todo;
 pub mod weather;
+pub mod work;
 
 use crate::clips::Recorder;
 use crate::config::{Config, DRAWER, Look, Mode, SYSTEM, TimerStyle, is_drawer};
 use crate::cover::Cover;
+use crate::desk::Desk;
 use crate::popup::Panel;
+use crate::shelf::Shelf;
 use crate::widget::FRAME_MS;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Seberapa rinci modul ditampilkan.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -363,6 +369,17 @@ pub trait Module {
     fn resting(&self, _cfg: &Config) -> bool {
         false
     }
+    /// Seberapa penting isinya sekarang, dari 0 sampai 100, untuk Modul Pintar. 0 berarti tidak perlu
+    /// ditampilkan, dan mulai [`smart::URGENT`] berarti mendesak.
+    fn rank(&self, _cfg: &Config) -> u8 {
+        0
+    }
+    /// Modul lain yang sedang diwakili modul ini.
+    fn stands_for(&self) -> Option<&'static str> {
+        None
+    }
+    /// Menerima nilai semua modul, dari yang paling penting.
+    fn consider(&mut self, _ranks: Vec<(&'static str, u8)>, _now: Instant) {}
     /// Satu baris tentang apa yang sedang berjalan, untuk ditampilkan laci yang menyimpannya.
     fn headline(&self, _cfg: &Config) -> Option<String> {
         None
@@ -400,6 +417,10 @@ pub trait Module {
     fn clips(&self) -> Option<&Recorder> {
         None
     }
+    /// Rak yang menangkap apa saja yang diseret ke modul ini.
+    fn shelf(&self) -> Option<&Shelf> {
+        None
+    }
     /// Apakah pop-up terbuka cukup dengan mengarahkan mouse ke bagian `action`.
     fn popup_on_hover(&self, _action: u32, _cfg: &Config) -> bool {
         false
@@ -409,7 +430,11 @@ pub trait Module {
 /// Tampilan satu modul pada tingkat tertentu.
 pub fn view(modules: &[Box<dyn Module>], index: usize, cfg: &Config, detail: Detail) -> Vec<Element> {
     let module = &modules[index];
-    if is_drawer(module.id()) { drawer::view(modules, cfg, module.id(), detail) } else { module.view(cfg, detail) }
+    match module.id() {
+        id if is_drawer(id) => drawer::view(modules, cfg, id, detail),
+        smart::ID => smart::view(modules, index, cfg, detail),
+        _ => module.view(cfg, detail),
+    }
 }
 
 /// Seperti [`view`], tapi dengan contoh kalau sedang tidak ada yang bisa ditampilkan.
@@ -468,19 +493,23 @@ pub fn glyph(id: &str) -> char {
         "privacy" => '\u{E7B3}',
         "quake" => '\u{E81D}',
         clipboard::ID => '\u{F0E3}',
+        work::ID => '\u{E821}',
+        shelf::ID => '\u{E7B8}',
+        smart::ID => '\u{EA80}',
         _ => '\u{E80F}',
     }
 }
 
 /// Id semua modul, dengan urutan yang sama dengan [`all`].
-pub const IDS: [&str; 28] = [
+pub const IDS: [&str; 31] = [
     DRAWER, "drawer2", "drawer3", "weather", "media", "volume", "mic", "todo", "pomodoro", "stopwatch", SYSTEM, "cpu",
     "ram", "gpu", "gpu_temp", "fan", "net", "disk", "battery", "clock", "calendar", "countdown", "prayer", "actions",
-    "guard", "privacy", "quake", clipboard::ID,
+    "guard", "privacy", "quake", clipboard::ID, work::ID, shelf::ID, smart::ID,
 ];
 
 pub fn all(cfg: &Config) -> Vec<Box<dyn Module>> {
     let sampler = stats::Sampler::start(cfg);
+    let desk = Desk::default();
     vec![
         Box::new(drawer::Drawer(DRAWER)),
         Box::new(drawer::Drawer("drawer2")),
@@ -490,7 +519,7 @@ pub fn all(cfg: &Config) -> Vec<Box<dyn Module>> {
         Box::new(audio::Volume::default()),
         Box::new(audio::Mic::default()),
         Box::new(todo::Todo::default()),
-        Box::new(pomodoro::Pomodoro::default()),
+        Box::new(pomodoro::Pomodoro::new(desk.clone())),
         Box::new(stopwatch::Stopwatch::default()),
         Box::new(system::System::new(sampler.clone())),
         Box::new(stats::Stat::new(stats::Kind::Cpu, sampler.clone())),
@@ -510,6 +539,9 @@ pub fn all(cfg: &Config) -> Vec<Box<dyn Module>> {
         Box::new(privacy::Privacy::default()),
         Box::new(quake::Quakes::default()),
         Box::new(clipboard::Clipboard::default()),
+        Box::new(work::Work::new(desk)),
+        Box::new(shelf::ShelfModule::default()),
+        Box::new(smart::Smart::default()),
     ]
 }
 

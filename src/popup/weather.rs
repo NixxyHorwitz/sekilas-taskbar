@@ -41,7 +41,7 @@ pub struct WeatherPanel {
 
 impl WeatherPanel {
     pub fn new(state: Arc<Mutex<State>>, cfg: &WeatherConfig) -> Self {
-        Self { state, fahrenheit: cfg.fahrenheit, moves: cfg.animate_popup && platform::animations() }
+        Self { state, fahrenheit: cfg.fahrenheit, moves: cfg.animate_popup && platform::animations() && !platform::still() }
     }
 
     fn card(p: &Painter, frame: Area) -> Area {

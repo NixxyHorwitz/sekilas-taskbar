@@ -1,10 +1,12 @@
 //! Pembungkus kecil untuk API Windows: tema, autostart, ikon tray, notifikasi.
 
-use crate::config::Config;
-use std::path::Path;
+use crate::config::{Config, SaverConfig};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
 use windows::Win32::Foundation::*;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -12,9 +14,10 @@ use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, Glo
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("Sekilas");
@@ -34,10 +37,30 @@ pub fn animations() -> bool {
     on.as_bool()
 }
 
-/// Penghemat baterai sedang menyala, jadi gerakan yang hanya hiasan dihentikan.
-pub fn saves_power() -> bool {
+static LEAN: AtomicBool = AtomicBool::new(false);
+static STILL: AtomicBool = AtomicBool::new(false);
+
+/// Memeriksa apakah laptop perlu dihemat: memakai baterai, atau penghemat Windows menyala.
+pub fn look_for_power(cfg: &SaverConfig) {
     let mut status = SYSTEM_POWER_STATUS::default();
-    unsafe { GetSystemPowerStatus(&mut status) }.is_ok() && status.SystemStatusFlag == 1
+    let known = unsafe { GetSystemPowerStatus(&mut status) }.is_ok();
+    let saving = known && status.SystemStatusFlag == 1;
+    // Bit 7 di `BatteryFlag` berarti komputer ini tidak punya baterai.
+    let on_battery = known && status.ACLineStatus == 0 && status.BatteryFlag & 128 == 0;
+    #[cfg(debug_assertions)]
+    let on_battery = on_battery || std::env::var_os("SEKILAS_UJI_BATERAI").is_some();
+    LEAN.store(cfg.on && on_battery || saving, Relaxed);
+    STILL.store(cfg.on && cfg.still && on_battery || saving, Relaxed);
+}
+
+/// Pembacaan berkala sebaiknya melambat.
+pub fn lean() -> bool {
+    LEAN.load(Relaxed)
+}
+
+/// Gerakan yang hanya hiasan sebaiknya berhenti.
+pub fn still() -> bool {
+    STILL.load(Relaxed)
 }
 
 /// Pesan yang dikirim ikon tray ke window utama.
@@ -154,6 +177,57 @@ fn processes() -> Vec<(u32, String)> {
     found
 }
 
+/// Nama exe pemilik jendela, tanpa ".exe". Aplikasi Store dicari di balik bingkainya.
+pub fn app_of(hwnd: HWND) -> Option<String> {
+    unsafe extern "system" fn inside(child: HWND, found: LPARAM) -> BOOL {
+        let found = unsafe { &mut *(found.0 as *mut (u32, u32)) };
+        let mut process = 0;
+        unsafe { GetWindowThreadProcessId(child, Some(&mut process)) };
+        if process != found.0 {
+            found.1 = process;
+        }
+        (found.1 == 0).into()
+    }
+    let mut process = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process)) };
+    let name = process_name(process)?;
+    if !name.eq_ignore_ascii_case("applicationframehost") {
+        return Some(name);
+    }
+    let mut found = (process, 0);
+    let _ = unsafe { EnumChildWindows(hwnd, Some(inside), LPARAM(&raw mut found as isize)) };
+    process_name(found.1).or(Some(name))
+}
+
+fn process_name(id: u32) -> Option<String> {
+    let mut path = [0u16; 600];
+    let mut length = path.len() as u32;
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id).ok()?;
+        let read = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut length);
+        let _ = CloseHandle(process);
+        read.ok()?;
+    }
+    let path = String::from_utf16_lossy(&path[..length as usize]);
+    Some(Path::new(&path).file_stem()?.to_string_lossy().into_owned())
+}
+
+pub fn title_of(hwnd: HWND) -> String {
+    let mut text = [0u16; 300];
+    let length = unsafe { GetWindowTextW(hwnd, &mut text) };
+    String::from_utf16_lossy(&text[..length.max(0) as usize])
+}
+
+/// Folder Unduhan pengguna, di mana pun letaknya.
+pub fn downloads() -> Option<PathBuf> {
+    unsafe {
+        let raw = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).ok()?;
+        let path = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0.cast()));
+        path.map(PathBuf::from)
+    }
+}
+
 pub fn running_apps() -> Vec<String> {
     processes().into_iter().map(|(_, name)| name).collect()
 }
@@ -203,6 +277,26 @@ pub fn open(program: &str, arguments: &str) {
     std::thread::spawn(move || unsafe {
         ShellExecuteW(None, w!("open"), &program, &arguments, None, SW_SHOWNORMAL);
     });
+}
+
+/// Menanyakan sebuah folder lewat jendela bawaan Windows. Tidak ada jawaban kalau dibatalkan.
+pub fn pick_folder() -> Receiver<String> {
+    let (answer, receiver) = channel();
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(dialog) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) else { return };
+        let _ = dialog.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+        if dialog.Show(None).is_err() {
+            return;
+        }
+        let Ok(name) = dialog.GetResult().and_then(|item| item.GetDisplayName(SIGDN_FILESYSPATH)) else { return };
+        if let Ok(path) = name.to_string() {
+            let _ = answer.send(path);
+        }
+        CoTaskMemFree(Some(name.0.cast()));
+        wake();
+    });
+    receiver
 }
 
 /// Membuka jendela pengaturan, langsung di halaman modul tertentu kalau `page` diisi.

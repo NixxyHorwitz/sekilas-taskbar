@@ -238,13 +238,17 @@ impl Module for Quakes {
         !self.current(cfg, now).is_some_and(|q| near(&q))
     }
 
+    fn rank(&self, cfg: &Config) -> u8 {
+        if self.resting(cfg) { 0 } else { 95 }
+    }
+
     fn styles(&self) -> &'static [Style] {
         STYLES
     }
 
     fn tick(&mut self, cfg: &Config) -> Option<Notice> {
         // Pratinjau di jendela pengaturan cukup memakai contoh.
-        if platform::is_settings() || !cfg.shows(self.id()) {
+        if platform::is_settings() || !cfg.runs(self.id()) {
             return None;
         }
         let shared = self.latest.clone();

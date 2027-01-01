@@ -1,9 +1,10 @@
 //! Membaca dan mengisi clipboard Windows, mengolah gambarnya, dan menekan Ctrl+V.
 
 use crate::cover::Picture;
+use std::path::Path;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
-use windows::Win32::Graphics::Gdi::{HBITMAP, HPALETTE};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, SIZE};
+use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HPALETTE};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, GetHGlobalFromStream};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, STATFLAG_NONAME, STATSTG};
@@ -11,9 +12,9 @@ use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{DragQueryFileW, HDROP, SHCreateMemStream};
+use windows::Win32::UI::Shell::{DragQueryFileW, HDROP, IShellItemImageFactory, SHCreateItemFromParsingName, SHCreateMemStream, SIIGBF_RESIZETOFIT};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-use windows::core::{Interface, PCWSTR, Result, w};
+use windows::core::{HSTRING, Interface, PCWSTR, Result, w};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Content {
@@ -135,7 +136,7 @@ fn content(board: Opened) -> Option<Content> {
             factory().ok()?.CreateBitmapFromHBITMAP(handle, HPALETTE::default(), WICBitmapIgnoreAlpha).ok()?
         };
         drop(board);
-        return encode(&bitmap.cast().ok()?).ok().map(Content::Image);
+        return encode(&bitmap.cast().ok()?, false).ok().map(Content::Image);
     }
     None
 }
@@ -201,7 +202,7 @@ fn factory() -> Result<IWICImagingFactory> {
     unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
 }
 
-fn encode(source: &IWICBitmapSource) -> Result<Vec<u8>> {
+fn encode(source: &IWICBitmapSource, alpha: bool) -> Result<Vec<u8>> {
     unsafe {
         let stream = CreateStreamOnHGlobal(None, true)?;
         let encoder = factory()?.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
@@ -213,7 +214,7 @@ fn encode(source: &IWICBitmapSource) -> Result<Vec<u8>> {
         let (mut width, mut height) = (0, 0);
         source.GetSize(&mut width, &mut height)?;
         frame.SetSize(width, height)?;
-        frame.SetPixelFormat(&mut GUID_WICPixelFormat24bppBGR.clone())?;
+        frame.SetPixelFormat(&mut if alpha { GUID_WICPixelFormat32bppBGRA } else { GUID_WICPixelFormat24bppBGR })?;
         frame.WriteSource(source, std::ptr::null())?;
         frame.Commit()?;
         encoder.Commit()?;
@@ -274,6 +275,47 @@ fn dib(png: &[u8]) -> Result<Vec<u8>> {
     Ok(dib)
 }
 
+/// Mengubah gambar apa pun yang dikenal Windows menjadi PNG. Yang beranimasi dibiarkan.
+pub fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    unsafe {
+        let stream = SHCreateMemStream(Some(bytes))?;
+        let decoder = factory().ok()?.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        if decoder.GetFrameCount().ok()? != 1 {
+            return None;
+        }
+        encode(&decoder.GetFrame(0).ok()?.cast().ok()?, true).ok()
+    }
+}
+
+/// Gambar yang sama sebagai PNG dan sebagai bitmap lama.
+pub fn both(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    Some((to_png(bytes)?, dib(bytes).ok()?))
+}
+
+/// Gambar kecil sebuah file seperti di Explorer, atau ikonnya kalau tidak punya. Harus dipanggil di
+/// thread dengan COM apartemen tunggal.
+pub fn file_picture(path: &Path, side: u32) -> Option<Picture> {
+    unsafe {
+        let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
+        let bitmap = item.GetImage(SIZE { cx: side as i32, cy: side as i32 }, SIIGBF_RESIZETOFIT).ok()?;
+        let picture = (|| {
+            let source = factory().ok()?.CreateBitmapFromHBITMAP(bitmap, HPALETTE::default(), WICBitmapUsePremultipliedAlpha).ok()?;
+            let (mut width, mut height) = (0, 0);
+            source.GetSize(&mut width, &mut height).ok()?;
+            let mut bytes = vec![0u8; width as usize * height as usize * 4];
+            source.CopyPixels(std::ptr::null(), width * 4, &mut bytes).ok()?;
+            let mut pixels: Vec<u32> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            // Foto sering datang tanpa keterangan tembus pandang sama sekali.
+            if pixels.iter().all(|p| p >> 24 == 0) {
+                pixels.iter_mut().for_each(|p| *p |= 0xFF00_0000);
+            }
+            Some(Picture { side: width, pixels })
+        })();
+        let _ = DeleteObject(bitmap);
+        picture
+    }
+}
+
 fn until(limit: Duration, ready: impl Fn() -> bool) -> bool {
     let start = Instant::now();
     while !ready() {
@@ -329,7 +371,7 @@ pub mod tests {
         let pixels: Vec<u8> = (0..width * height).flat_map(pixel).collect();
         let format = &GUID_WICPixelFormat32bppBGRA;
         let bitmap = unsafe { factory().unwrap().CreateBitmapFromMemory(width, height, format, width * 4, &pixels) }.unwrap();
-        encode(&bitmap.cast().unwrap()).unwrap()
+        encode(&bitmap.cast().unwrap(), false).unwrap()
     }
 
     #[test]

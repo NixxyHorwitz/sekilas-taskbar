@@ -1,6 +1,6 @@
 [package]
 name = "sekilas"
-version = "2.4.0"
+version = "2.5.0"
 edition = "2024"
 description = "Widget modular untuk taskbar Windows 11"
 license = "MIT"
@@ -12,6 +12,8 @@ publish = false
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"
+# Dibutuhkan `windows` untuk membuat objek COM sendiri.
+windows-core = "0.58"
 
 # Jendela pengaturan. Versi egui ini dan pustaka di bawahnya dikunci karena versi yang lebih
 # baru membutuhkan dlltool, yang tidak ada di toolchain windows-gnu bawaan rustup.
@@ -56,6 +58,7 @@ features = [
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_Shutdown",
+    "Win32_System_SystemServices",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Time",
@@ -66,8 +69,10 @@ features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
+    "implement",
 ]
 
 [profile.release]

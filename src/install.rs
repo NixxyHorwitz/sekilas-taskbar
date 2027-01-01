@@ -2,9 +2,9 @@
 //! di Settings. Semuanya di folder dan registry milik pengguna, jadi tidak perlu hak admin.
 
 use crate::config::Config;
-use crate::modules::clipboard::FOLDER;
+use crate::modules::clipboard;
 use crate::widget::MAIN_CLASS;
-use crate::{platform, settings};
+use crate::{platform, settings, shelf, work};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,6 +24,9 @@ pub const QUIET: &str = "--quiet";
 
 /// Setelan, tugas dan catatan, serta riwayat fokus.
 const DATA_FILES: [&str; 3] = ["config.toml", "todo.json", "riwayat.json"];
+
+/// Riwayat clipboard, catatan Mode Kerja, dan isi rak.
+const FOLDERS: [&str; 3] = [clipboard::FOLDER, work::FOLDER, shelf::FOLDER];
 
 const APP_PATH_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\sekilas.exe");
 const UNINSTALL_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Sekilas");
@@ -67,7 +70,12 @@ pub fn install() -> Result<()> {
             }
         }
     }
-    copy_clips(&source.with_file_name(FOLDER), &target.with_file_name(FOLDER));
+    for name in FOLDERS {
+        let (from, to) = (source.with_file_name(name), target.with_file_name(name));
+        if from.exists() && !to.exists() {
+            let _ = copy_folder(&from, &to);
+        }
+    }
     let config = target.with_file_name("config.toml");
     if let Some(cfg) = std::fs::read_to_string(&config).ok().and_then(|text| Config::upgraded(&text)) {
         cfg.save_to(&config);
@@ -95,7 +103,7 @@ pub fn install() -> Result<()> {
 }
 
 pub fn uninstall(quiet: bool) -> Result<()> {
-    let question = w!("Hapus juga setelan, daftar tugas, catatan, dan riwayat clipboard Sekilas?\n\nPilih Tidak untuk menyimpannya kalau nanti Sekilas dipasang lagi.");
+    let question = w!("Hapus juga setelan, daftar tugas, catatan, riwayat clipboard, rekaman Mode Kerja, dan isi rak Sekilas?\n\nPilih Tidak untuk menyimpannya kalau nanti Sekilas dipasang lagi.");
     let style = MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND;
     let answer = if quiet { IDNO } else { unsafe { MessageBoxW(None, question, w!("Copot Sekilas"), style) } };
     if answer == IDCANCEL {
@@ -113,15 +121,18 @@ pub fn uninstall(quiet: bool) -> Result<()> {
     Ok(())
 }
 
-/// Riwayat clipboard dari salinan portabel, kalau yang terpasang belum punya.
-fn copy_clips(from: &Path, to: &Path) {
-    let Ok(files) = std::fs::read_dir(from) else { return };
-    if to.exists() || std::fs::create_dir_all(to).is_err() {
-        return;
+/// Menyalin folder beserta isinya.
+fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for file in std::fs::read_dir(from)?.flatten() {
+        let (from, to) = (file.path(), to.join(file.file_name()));
+        if from.is_dir() {
+            copy_folder(&from, &to)?;
+        } else {
+            std::fs::copy(from, to)?;
+        }
     }
-    for file in files.flatten() {
-        let _ = std::fs::copy(file.path(), to.join(file.file_name()));
-    }
+    Ok(())
 }
 
 /// Exe yang sedang berjalan tidak bisa menghapus dirinya, jadi `cmd` yang melakukannya sesaat
@@ -129,16 +140,16 @@ fn copy_clips(from: &Path, to: &Path) {
 fn delete_own_files(exe: &Path, data: bool) -> Result<()> {
     let folder = exe.parent().unwrap();
     let mut names = vec!["sekilas.exe", "config.tmp", "todo.tmp", "riwayat.tmp"];
-    let mut clips = String::new();
+    let mut folders = String::new();
     if data {
         names.extend(DATA_FILES);
         names.push("config.toml.bak");
-        clips = format!(" & rmdir /s /q \"{}\"", folder.join(FOLDER).display());
+        folders = FOLDERS.iter().map(|name| format!(" & rmdir /s /q \"{}\"", folder.join(name).display())).collect();
     }
     let files: String = names.iter().map(|name| format!(" \"{}\"", folder.join(name).display())).collect();
     Command::new("cmd.exe")
         .raw_arg(format!(
-            "/d /c \"ping -n 3 127.0.0.1 >nul & del /q{files}{clips} & rmdir \"{}\"\"",
+            "/d /c \"ping -n 3 127.0.0.1 >nul & del /q{files}{folders} & rmdir \"{}\"\"",
             folder.display()
         ))
         .current_dir(std::env::temp_dir())

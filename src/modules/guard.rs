@@ -73,7 +73,9 @@ impl Trouble {
 
 /// Nama proses yang enak dibaca.
 pub fn friendly(name: &str) -> String {
-    const KNOWN: [(&str, &str); 8] = [
+    const KNOWN: [(&str, &str); 14] = [
+        ("explorer", "File Explorer"), ("windowsterminal", "Terminal"), ("devenv", "Visual Studio"), ("powerpnt", "PowerPoint"),
+        ("mspaint", "Paint"), ("olk", "Outlook"),
         ("msedge", "Edge"), ("msedgewebview2", "WebView Edge"), ("code", "VS Code"), ("winword", "Word"), ("vmmem", "WSL"),
         ("vmmemwsl", "WSL"), ("javaw", "Java"), ("msmpeng", "Windows Defender"),
     ];
@@ -274,12 +276,16 @@ impl Module for Guard {
         self.troubles.lock().unwrap().first().map(|t| format!("{} · {}", t.title, t.advice()))
     }
 
+    fn rank(&self, _cfg: &Config) -> u8 {
+        if self.troubles.lock().unwrap().is_empty() { 0 } else { 88 }
+    }
+
     fn styles(&self) -> &'static [Style] {
         TEXT_STYLES
     }
 
     fn tick(&mut self, cfg: &Config) -> Option<Notice> {
-        if !cfg.shows(self.id()) {
+        if !cfg.runs(self.id()) {
             self.troubles.lock().unwrap().clear();
             return None;
         }

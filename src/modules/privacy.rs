@@ -7,7 +7,7 @@ use crate::config::Config;
 use crate::platform;
 use crate::popup::Panel;
 use crate::popup::privacy::PrivacyPanel;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_EVENT};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
@@ -147,6 +147,13 @@ fn read_all(keys: &[(Device, Key)]) -> Vec<Use> {
     uses
 }
 
+/// Dibaca sekali saat ditanya, tanpa pengamat.
+pub fn microphone_busy() -> bool {
+    let path = format!("{STORE}\\{}", Device::Microphone.key());
+    let key = Key::open(HKEY_CURRENT_USER, &path).map(|key| (Device::Microphone, key));
+    read_all(key.as_slice()).iter().any(|u| u.active)
+}
+
 pub type Uses = Arc<Mutex<Vec<Use>>>;
 
 /// Menunggu Windows mencatat perubahan. Tidak ada yang dibaca selama tidak ada kabar.
@@ -189,11 +196,44 @@ impl Drop for Stop {
     }
 }
 
+/// Pengamat yang berjalan selama masih ada yang memegangnya. Semua yang butuh memakai yang sama.
+pub struct Watcher {
+    pub uses: Uses,
+    stop: Arc<Stop>,
+}
+
+impl Watcher {
+    pub fn shared() -> Option<Arc<Self>> {
+        static RUNNING: Mutex<Weak<Watcher>> = Mutex::new(Weak::new());
+        let mut running = RUNNING.lock().unwrap();
+        if let Some(watcher) = running.upgrade() {
+            return Some(watcher);
+        }
+        let stop = Arc::new(Stop(unsafe { CreateEventW(None, true, false, None) }.ok()?.0 as isize));
+        let watcher = Arc::new(Self { uses: Uses::default(), stop: stop.clone() });
+        let uses = watcher.uses.clone();
+        std::thread::spawn(move || run(&uses, stop.handle()));
+        *running = Arc::downgrade(&watcher);
+        Some(watcher)
+    }
+
+    /// Mikrofon sedang dipakai aplikasi apa pun.
+    pub fn microphone(&self) -> bool {
+        self.uses.lock().unwrap().iter().any(|u| u.active && u.device == Device::Microphone)
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        let _ = unsafe { SetEvent(self.stop.handle()) };
+    }
+}
+
 #[derive(Default)]
 pub struct Privacy {
     uses: Uses,
-    /// Ada selama pengamatnya berjalan.
-    watcher: Option<Arc<Stop>>,
+    /// Ada selama modulnya dipakai.
+    watcher: Option<Arc<Watcher>>,
     /// Pemakaian yang sudah diketahui, supaya notifikasinya hanya untuk yang baru.
     seen: Option<Vec<(String, Device)>>,
 }
@@ -235,11 +275,10 @@ const STYLES: &[Style] = &[TEXT_STYLES[1], TEXT_STYLES[0], TEXT_STYLES[2], ("bes
 
 impl Privacy {
     fn start(&mut self) {
-        let Ok(stop) = (unsafe { CreateEventW(None, true, false, None) }) else { return };
-        let stop = Arc::new(Stop(stop.0 as isize));
-        let (shared, own) = (self.uses.clone(), stop.clone());
-        std::thread::spawn(move || run(&shared, own.handle()));
-        self.watcher = Some(stop);
+        self.watcher = Watcher::shared();
+        if let Some(watcher) = &self.watcher {
+            self.uses = watcher.uses.clone();
+        }
     }
 
     /// Yang baru mulai memakai sejak pemeriksaan sebelumnya.
@@ -286,15 +325,18 @@ impl Module for Privacy {
         uses.iter().find(|u| u.active).map(|u| format!("{} dipakai {}", u.device.name(), u.app))
     }
 
+    fn rank(&self, cfg: &Config) -> u8 {
+        if self.resting(cfg) { 0 } else { 75 }
+    }
+
     fn styles(&self) -> &'static [Style] {
         STYLES
     }
 
     fn tick(&mut self, cfg: &Config) -> Option<Notice> {
-        if !cfg.shows(self.id()) {
-            if let Some(stop) = self.watcher.take() {
-                let _ = unsafe { SetEvent(stop.handle()) };
-                self.uses.lock().unwrap().clear();
+        if !cfg.runs(self.id()) {
+            if self.watcher.take().is_some() {
+                self.uses = Uses::default();
                 self.seen = None;
             }
             return None;

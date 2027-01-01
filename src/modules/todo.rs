@@ -122,6 +122,19 @@ impl Module for Todo {
         }
     }
 
+    fn rank(&self, _cfg: &Config) -> u8 {
+        let now = now();
+        let open = self.book.tasks.iter().filter(|t| !t.done);
+        // Yang lewat lebih dari sehari sudah bukan urusan mendadak.
+        let nearest = open.clone().filter_map(Task::due).filter(|due| now - due < 1440).min();
+        match nearest {
+            Some(due) if due <= now => 72,
+            Some(due) if due - now <= 60 => 66,
+            Some(due) if due.div_euclid(1440) == now.div_euclid(1440) => 18,
+            _ => if open.count() > 0 { 14 } else { 0 },
+        }
+    }
+
     fn styles(&self) -> &'static [Style] {
         STYLES
     }
@@ -140,7 +153,7 @@ impl Module for Todo {
         }
         let now = now();
         // Jendela pengaturan hanya menampilkan pratinjau; yang mengingatkan adalah widget.
-        if platform::is_settings() || !cfg.shows(self.id()) || self.book.next_reminder().is_none_or(|due| due > now) {
+        if platform::is_settings() || !cfg.runs(self.id()) || self.book.next_reminder().is_none_or(|due| due > now) {
             return None;
         }
         // Dibaca ulang supaya perubahan dari jendela lain tidak tertimpa.

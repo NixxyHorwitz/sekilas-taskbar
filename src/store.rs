@@ -4,10 +4,12 @@
 //! membacanya, jadi tiap perubahan langsung ditulis.
 
 use crate::config::{data_file, modified, write_atomic};
+use crate::desk::span;
 use crate::when::{self, Repeat};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::SystemTime;
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
@@ -25,10 +27,22 @@ pub struct Task {
     /// Pengingat untuk waktu itu sudah muncul.
     #[serde(skip_serializing_if = "not")]
     pub reminded: bool,
+    /// Waktu fokus Pomodoro dicatat di tugas ini.
+    #[serde(skip_serializing_if = "not")]
+    pub active: bool,
+    /// Detik fokus yang terkumpul, dan jumlah sesi yang selesai.
+    #[serde(skip_serializing_if = "zero")]
+    pub focus: u32,
+    #[serde(skip_serializing_if = "zero")]
+    pub rounds: u32,
 }
 
 fn never(repeat: &Repeat) -> bool {
     *repeat == Repeat::Never
+}
+
+fn zero(value: &u32) -> bool {
+    *value == 0
 }
 
 fn not(value: &bool) -> bool {
@@ -53,6 +67,12 @@ impl Task {
         self.due().map(|due| due_label(due, self.repeat, now))
     }
 
+    /// "1 j 40 m · 4 sesi"
+    pub fn focus_label(&self) -> Option<String> {
+        let time = (self.focus >= 60).then(|| span(self.focus.into()))?;
+        Some(if self.rounds > 0 { format!("{time} · {} sesi", self.rounds) } else { time })
+    }
+
     /// Sudah waktunya diingatkan, dan belum pernah.
     fn rings(&self, now: i64) -> bool {
         !self.done && !self.reminded && self.due().is_some_and(|due| due <= now)
@@ -63,6 +83,9 @@ pub fn due_label(due: i64, repeat: Repeat, now: i64) -> String {
     let text = when::label(due, now);
     if repeat == Repeat::Never { text } else { format!("{text} · {}", repeat.name()) }
 }
+
+/// Widget menulis daftar tugas dari dua thread, jadi harus bergiliran.
+static TURN: Mutex<()> = Mutex::new(());
 
 /// Tugas yang waktunya kurang dari ini didahulukan di taskbar.
 const SOON: i64 = 60;
@@ -94,6 +117,23 @@ impl Notebook {
     }
 
     pub fn save(&self) {
+        let _turn = TURN.lock();
+        self.write();
+    }
+
+    /// Mengubah isi file terbaru dari thread mana pun. File yang rusak dibiarkan.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn edit(change: impl FnOnce(&mut Self)) {
+        let _turn = TURN.lock();
+        let Ok(mut book) = Self::load() else { return };
+        let before = book.clone();
+        change(&mut book);
+        if book != before {
+            book.write();
+        }
+    }
+
+    fn write(&self) {
         let path = Self::path();
         if Self::load().is_err() {
             let _ = std::fs::copy(&path, path.with_extension("json.bak"));
@@ -157,9 +197,30 @@ impl Notebook {
         }
         let mut task = self.tasks.remove(index);
         task.done = !task.done;
+        task.active = false;
         let at = self.open_tasks();
         self.tasks.insert(at, task);
         Some(at)
+    }
+
+    /// Memilih tugas yang sedang difokuskan, atau melepasnya kalau sudah terpilih.
+    pub fn focus_on(&mut self, index: usize) {
+        for (i, task) in self.tasks.iter_mut().enumerate() {
+            task.active = i == index && !task.active && !task.done;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn focused(&self) -> Option<&Task> {
+        self.tasks.iter().find(|t| t.active)
+    }
+
+    /// Menambah (atau mengurangi) waktu fokus tugas yang sedang dipilih.
+    pub fn credit(&mut self, seconds: i64, rounds: u32) {
+        if let Some(task) = self.tasks.iter_mut().find(|t| t.active) {
+            task.focus = (i64::from(task.focus) + seconds).clamp(0, u32::MAX.into()) as u32;
+            task.rounds += rounds;
+        }
     }
 
     pub fn clear_done(&mut self) {
@@ -298,6 +359,28 @@ mod tests {
         book.clear_done();
         assert_eq!(book.tasks.len(), 3);
         assert_eq!(book.toggle_task(99, 0), None);
+    }
+
+    #[test]
+    fn focus_time_goes_to_the_chosen_task() {
+        let mut book = Notebook::default();
+        ["a", "b"].iter().for_each(|t| book.add_task(t));
+        book.credit(600, 1);
+        assert!(book.tasks.iter().all(|t| t.focus == 0));
+        book.focus_on(1);
+        book.credit(5400, 3);
+        book.credit(600, 1);
+        assert_eq!(book.focused().and_then(Task::focus_label).as_deref(), Some("1 j 40 m · 4 sesi"));
+        book.credit(-9999, 0);
+        assert_eq!((book.tasks[1].focus, book.tasks[1].focus_label()), (0, None));
+        book.focus_on(0);
+        assert_eq!(book.tasks.iter().map(|t| t.active).collect::<Vec<_>>(), [true, false]);
+        // Yang selesai tidak lagi dihitung, dan mengklik yang sama melepasnya.
+        book.toggle_task(0, 0);
+        assert!(book.focused().is_none());
+        book.focus_on(0);
+        book.focus_on(0);
+        assert!(book.focused().is_none());
     }
 
     #[test]

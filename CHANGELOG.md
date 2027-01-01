@@ -2,6 +2,19 @@
 
 Versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## 2.5.0
+
+- Modul baru: rak file. Seret file, folder, foto dari web, tautan, atau teks ke modulnya, lalu lempar lagi ke aplikasi lain. Foto dari web tidak perlu diunduh dulu, dan WebP atau AVIF diubah menjadi PNG supaya bisa dibuka di mana saja
+- Modul baru: Mode Kerja. Merekam sesi kerja lalu merangkumnya: aplikasi yang paling lama dan paling sering dipakai, data naik dan turun, tugas selesai, rentang fokus terpanjang, lama mikrofon menyala, unduhan, dan commit git
+- Laporan mingguan dari semua sesi Mode Kerja, yang bisa disalin sebagai teks
+- Penjaga fokus: aplikasi pengganggu pilihan sendiri diminimalkan selama timer fokus berjalan. Awalnya mati
+- Modul baru: Modul Pintar. Satu tempat yang isinya berganti ke yang sedang penting, seperti lagu, Pomodoro, pengingat, hujan, atau baterai lemah. Gulir untuk memilih sendiri
+- Pomodoro menjeda diri kalau kamu pergi, dengan batas diam yang bisa diatur. Video dan rapat bisa tetap dihitung
+- Pomodoro punya pop-up berisi tombol, tugas yang sedang difokuskan, dan grafik seminggu
+- Waktu fokus tercatat per tugas. Pilih tugasnya di to-do, dan Pomodoro menambahkan waktunya ke situ
+- Hemat baterai: tanpa charger, animasi berhenti dan pembacaan data melambat. Bisa diatur di Umum
+- Mencopot dan memasang ulang ikut mengurus folder rak dan rekaman Mode Kerja
+
 ## 2.4.0
 
 - Lirik berjalan di taskbar dan pop-up lagu. Klik satu baris untuk melompat ke bagian itu. Awalnya mati, nyalakan lewat klik kanan pada modul lagu

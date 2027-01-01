@@ -203,12 +203,20 @@ impl Module for Prayer {
         }
     }
 
+    fn rank(&self, cfg: &Config) -> u8 {
+        match next(cfg) {
+            Some((_, _, next)) if next.at - next.now.minute <= 15.0 => 78,
+            Some(_) => 8,
+            None => 0,
+        }
+    }
+
     fn styles(&self) -> &'static [Style] {
         STYLES
     }
 
     fn tick(&mut self, cfg: &Config) -> Option<Notice> {
-        if !cfg.prayer.remind || !cfg.shows(self.id()) {
+        if !cfg.prayer.remind || !cfg.runs(self.id()) {
             return None;
         }
         let (city, latitude, longitude) = place(cfg)?;

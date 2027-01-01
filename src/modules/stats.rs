@@ -70,6 +70,8 @@ pub struct Sampler {
     watched: Mutex<Option<Instant>>,
     thread: OnceLock<Thread>,
     refresh_ms: AtomicU32,
+    /// Jeda selama laptop perlu dihemat.
+    saver_ms: AtomicU32,
     wanted: AtomicU32,
     drive: Mutex<String>,
 }
@@ -83,6 +85,7 @@ impl Sampler {
             watched: Mutex::default(),
             thread: OnceLock::new(),
             refresh_ms: AtomicU32::new(0),
+            saver_ms: AtomicU32::new(0),
             wanted: AtomicU32::new(0),
             drive: Mutex::default(),
         });
@@ -111,9 +114,10 @@ impl Sampler {
 
     fn configure(&self, cfg: &Config) {
         self.refresh_ms.store(cfg.refresh_ms, Relaxed);
+        self.saver_ms.store(cfg.saver.refresh_ms, Relaxed);
         // Penjaga laptop ikut membaca prosesor, dan suhu GPU kalau GPU-nya memang sudah dibaca.
-        let guarded = |id: &str| cfg.shows("guard") && (id == "cpu" || id == "gpu_temp" && cfg.shows("gpu"));
-        let wanted = SOURCES.iter().zip(0..).map(|(id, bit)| u32::from(cfg.shows(id) || guarded(id)) << bit).sum();
+        let guarded = |id: &str| cfg.runs("guard") && (id == "cpu" || id == "gpu_temp" && cfg.runs("gpu"));
+        let wanted = SOURCES.iter().zip(0..).map(|(id, bit)| u32::from(cfg.runs(id) || guarded(id)) << bit).sum();
         self.wanted.store(wanted, Relaxed);
         let mut drive = self.drive.lock().unwrap();
         if *drive != cfg.disk.drive {
@@ -132,7 +136,10 @@ impl Sampler {
             let wanted = self.wanted.load(Relaxed);
             let want = |id: &str| SOURCES.iter().zip(0..).any(|(s, bit)| *s == id && wanted >> bit & 1 == 1);
             let (want_gpu, want_temp) = (want("gpu"), want("gpu_temp"));
-            let refresh = self.refresh_ms.load(Relaxed);
+            let mut refresh = self.refresh_ms.load(Relaxed);
+            if platform::lean() {
+                refresh = refresh.max(self.saver_ms.load(Relaxed));
+            }
             let watched = self.watched.lock().unwrap().is_some_and(|t| t.elapsed() < WATCHED_FOR);
             // Driver kipas cukup lambat menjawab, dan putarannya tidak berubah secepat itu.
             if !want("fan") {
@@ -271,7 +278,7 @@ fn battery() -> Option<Battery> {
 
 /// Kecepatan internet dari penghitung semua kartu jaringan fisik.
 #[derive(Default)]
-struct Traffic {
+pub struct Traffic {
     /// Kartu yang sedang tersambung. Daftar lengkapnya mahal, jadi tidak dicari tiap kali.
     cards: Vec<u32>,
     reads: u32,
@@ -283,6 +290,12 @@ const FIND_CARDS_EVERY: u32 = 10;
 
 impl Traffic {
     fn read(&mut self) -> Option<(f64, f64)> {
+        let (seconds, down, up) = self.moved()?;
+        Some((down as f64 / seconds, up as f64 / seconds))
+    }
+
+    /// Detik sejak pembacaan sebelumnya, dan byte yang turun dan naik selama itu.
+    pub fn moved(&mut self) -> Option<(f64, u64, u64)> {
         let known = (self.reads % FIND_CARDS_EVERY != 0).then(|| card_totals(&self.cards)).flatten();
         self.reads = self.reads.wrapping_add(1);
         let (down, up) = match known {
@@ -301,7 +314,7 @@ impl Traffic {
         let (then, old_down, old_up) = self.previous.replace((now, down, up))?;
         let seconds = now.duration_since(then).as_secs_f64().max(0.001);
         // Penghitung bisa mundur saat kartu jaringan dimatikan.
-        Some((down.saturating_sub(old_down) as f64 / seconds, up.saturating_sub(old_up) as f64 / seconds))
+        Some((seconds, down.saturating_sub(old_down), up.saturating_sub(old_up)))
     }
 }
 
@@ -536,7 +549,7 @@ impl Module for Stat {
         let mut notice = None;
         if snapshot.serial != self.serial {
             let value = self.value(&snapshot, cfg);
-            let limit = cfg.alerts.get(self.id()).filter(|_| cfg.shows(self.id())).map(|&l| l as f32);
+            let limit = cfg.alerts.get(self.id()).filter(|_| cfg.runs(self.id())).map(|&l| l as f32);
             if let (Some(value), Some(limit)) = (value, limit) {
                 let charging = snapshot.battery.is_some_and(|b| b.charging);
                 let (excess, text) = match self.kind {
@@ -562,6 +575,14 @@ impl Module for Stat {
 
     fn popup(&self, cfg: &Config) -> Option<Box<dyn Panel>> {
         Some(Box::new(SystemPanel::new(self.sampler.clone(), Some(self.id()), cfg)))
+    }
+
+    fn rank(&self, _cfg: &Config) -> u8 {
+        match battery().filter(|_| self.kind == Kind::Battery) {
+            Some(Battery { percent, charging: false, .. }) if percent <= 20.0 => 90,
+            Some(Battery { charging: true, percent, .. }) if percent < 99.0 => 12,
+            _ => 0,
+        }
     }
 
     fn styles(&self) -> &'static [Style] {

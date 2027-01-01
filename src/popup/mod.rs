@@ -12,13 +12,16 @@ pub mod guard;
 mod input;
 pub mod media;
 pub mod menu;
+pub mod pomodoro;
 pub mod prayer;
 pub mod privacy;
 pub mod quake;
+pub mod shelf;
 pub mod system;
 pub mod todo;
 pub mod update;
 pub mod weather;
+pub mod work;
 
 use crate::canvas::{Area, Canvas};
 use crate::config::Config;
@@ -26,6 +29,7 @@ use crate::modules::Module;
 use crate::paint::Coat;
 use crate::platform;
 use crate::render::{BRAND, Face, Theme};
+use crate::shelf::Item;
 use crate::touch::{Feel, Touch, Touched};
 use crate::widget::FRAME_MS;
 use std::time::{Duration, Instant};
@@ -103,6 +107,18 @@ pub trait Panel {
     /// Tetap terbuka sampai dijawab, walaupun Windows tidak memberinya fokus.
     fn stays(&self) -> bool {
         false
+    }
+    /// Menerima yang diseret dari aplikasi lain.
+    fn catches(&self) -> bool {
+        false
+    }
+    /// Tetap terbuka saat pengguna pindah ke aplikasi lain.
+    fn sticky(&self) -> bool {
+        false
+    }
+    /// Yang ikut terbawa kalau bagian `action` diseret keluar.
+    fn lifts(&self, _action: u32) -> Vec<Item> {
+        Vec::new()
     }
     /// Modul yang digambar di bagian `action`, untuk menu klik kanan.
     fn module_at(&self, _action: u32) -> Option<usize> {
@@ -238,6 +254,8 @@ pub struct Popup {
     hover: Option<u32>,
     touch: Touch,
     keys: Vec<u32>,
+    /// Tempat mouse mulai menekan sesuatu yang bisa diseret keluar.
+    lifted: Option<(i32, i32)>,
     /// Tinggi mouse saat mulai menarik penggeser.
     held: Option<i32>,
     /// Paruh pertama karakter di luar BMP, misalnya emoji.
@@ -286,6 +304,7 @@ impl Popup {
             hover: None,
             touch: Touch::default(),
             keys: Vec::new(),
+            lifted: None,
             held: None,
             surrogate: None,
             opened: Instant::now(),
@@ -433,11 +452,42 @@ impl Popup {
 
     pub fn click(&mut self, x: i32, y: i32) -> Response {
         let Some(action) = self.at(x, y) else { return Response::Stay };
+        // Baru dianggap klik setelah dilepas, karena bisa jadi awal dari menyeret.
+        if !self.panel.lifts(action).is_empty() {
+            self.lifted = Some((x, y));
+            return Response::Stay;
+        }
         self.held = self.panel.drags(action).then_some(y);
         if self.keys.contains(&action) {
             self.touch.press(Instant::now());
         }
         self.panel.click(action)
+    }
+
+    /// Mouse bergerak sambil menekan. Isinya yang harus mulai diseret keluar, kalau sudah cukup jauh.
+    pub fn lift(&mut self, x: i32, y: i32, distance: i32) -> Option<Vec<Item>> {
+        let (from_x, from_y) = self.lifted?;
+        if (x - from_x).abs().max((y - from_y).abs()) < distance {
+            return None;
+        }
+        self.lifted = None;
+        Some(self.panel.lifts(self.at(from_x, from_y)?))
+    }
+
+    /// Yang tadi ditekan ternyata tidak diseret, jadi itu klik biasa.
+    pub fn drop_lift(&mut self) -> Option<Response> {
+        let (x, y) = self.lifted.take()?;
+        let action = self.at(x, y)?;
+        Some(self.panel.click(action))
+    }
+
+    pub fn catches(&self) -> bool {
+        self.panel.catches()
+    }
+
+    /// Dibuka dengan klik dan boleh ditinggal ke aplikasi lain.
+    pub fn sticky(&self) -> bool {
+        self.pinned && self.panel.sticky()
     }
 
     /// Menarik penggeser. Mouse boleh naik turun selama tombolnya masih ditekan.
@@ -546,6 +596,12 @@ mod tests {
             ("tugas", Box::new(todo::TodoPanel::example())),
             ("penjaga", Box::new(guard::GuardPanel::example(sampler, &apps))),
             ("clipboard", Box::new(clipboard::tests::example().0)),
+            ("kerja", Box::new(work::WorkPanel::example(false))),
+            ("rak", Box::new(shelf::ShelfPanel::example(7, false))),
+            ("rak-lepas", Box::new(shelf::ShelfPanel::example(4, true))),
+            ("rak-kosong", Box::new(shelf::ShelfPanel::example(0, false))),
+            ("kerja-minggu", Box::new(work::WorkPanel::example(true))),
+            ("pomodoro", Box::new(pomodoro::PomodoroPanel::example(pomodoro_timer()))),
             ("privasi", Box::new(privacy::PrivacyPanel::new(Arc::new(Mutex::new(uses))))),
         ];
         for (name, panel) in &mut panels {
@@ -553,6 +609,15 @@ mod tests {
                 save(panel.as_mut(), light, &format!("contoh-{name}"));
             }
         }
+    }
+
+    fn pomodoro_timer() -> crate::modules::Timer {
+        use crate::modules::{self, Detail, Element};
+        let cfg = Config { modules: Vec::new(), ..Config::default() };
+        let all = modules::all(&cfg);
+        let view = all.iter().find(|m| m.id() == "pomodoro").unwrap().view(&cfg, Detail::Full).pop();
+        let Some(Element::Timer(timer)) = view else { panic!() };
+        modules::Timer { time: "17:30".into(), level: 0.7, done: 2, running: true, ..timer }
     }
 
     /// Menyimpan gambar panel ke folder sementara.

@@ -146,7 +146,7 @@ impl Module for Clock {
     }
 
     fn tick(&mut self, cfg: &Config) -> Option<Notice> {
-        if self.city != cfg.clock.city && cfg.shows(self.id()) {
+        if self.city != cfg.clock.city && cfg.runs(self.id()) {
             self.city.clone_from(&cfg.clock.city);
             self.zone = find_zone(&self.city);
         }

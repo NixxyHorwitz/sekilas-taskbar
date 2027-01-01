@@ -2,7 +2,7 @@
 
 pub mod shortcut;
 mod store;
-mod system;
+pub mod system;
 
 pub use store::{Clip, Kind};
 

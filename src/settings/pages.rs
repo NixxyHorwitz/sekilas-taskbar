@@ -8,8 +8,9 @@ use super::style::{
 use super::{App, Page, about};
 use crate::clips::shortcut;
 use crate::config::{
-    Chime, Config, DRAWER, Display, FanSource, Link, Look, Mode, STATS, SYSTEM, Shape, Side, WeatherConfig, ZOOM, accepts, is_drawer, is_stat, parse_color,
+    Chime, Config, DRAWER, Display, FanSource, Link, Look, Mode, STATS, SYSTEM, Shape, Side, WATCHABLE, WeatherConfig, ZOOM, accepts, is_drawer, is_stat, parse_color,
 };
+use crate::modules::guard::friendly;
 use crate::modules::weather::{Place, look_up, search};
 use crate::modules::{Detail, Element, actions, clock, countdown, glyph, prayer, stats};
 use crate::modules;
@@ -17,6 +18,7 @@ use crate::paint::{self, Coat, Role};
 use crate::sound::{self, Event};
 use crate::store::{Task, date_text, long_date, now, parse_date, today, weekday};
 use crate::popup::menu::MODES;
+use crate::work::journal;
 use crate::{install, platform, update};
 use eframe::egui::{self, Align, Align2, Color32, ComboBox, Layout, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, pos2, vec2};
 use std::sync::mpsc::{Receiver, channel};
@@ -347,6 +349,18 @@ impl App {
                 let options = [(500, "0,5 dtk"), (1000, "1 dtk"), (2000, "2 dtk"), (5000, "5 dtk")];
                 segmented(ui, &mut self.cfg.refresh_ms, &options);
             });
+            let saver = &mut self.cfg.saver;
+            row(ui, "Hemat saat memakai baterai", "Kembali seperti biasa begitu charger dipasang", |ui| {
+                switch(ui, &mut saver.on);
+            });
+            if saver.on {
+                row(ui, "Jeda pembaruan di baterai", "", |ui| {
+                    segmented(ui, &mut saver.refresh_ms, &[(2000, "2 dtk"), (3000, "3 dtk"), (5000, "5 dtk"), (10_000, "10 dtk")]);
+                });
+                row(ui, "Hentikan animasi di baterai", "Kipas, cuaca, dan kartu jam lipat diam dulu", |ui| {
+                    switch(ui, &mut saver.still);
+                });
+            }
             row(ui, "Cuaca bawaan Windows", "Matikan lewat bagian Widget di setelan taskbar", |ui| {
                 if button(ui, "Buka setelan taskbar") {
                     platform::open("ms-settings:taskbar", "");
@@ -469,6 +483,9 @@ impl App {
             "guard" => self.guard_page(ui),
             "privacy" => self.privacy_page(ui),
             "clipboard" => self.clipboard_page(ui),
+            "work" => self.work_page(ui),
+            "shelf" => self.shelf_page(ui),
+            "smart" => self.smart_page(ui),
             "todo" => self.todo_page(ui),
             "pomodoro" => self.pomodoro_page(ui),
             "calendar" | "stopwatch" => {}
@@ -499,6 +516,10 @@ impl App {
             _ => {}
         }
 
+        if id == "smart" {
+            note(ui, "Warnanya mengikuti modul yang sedang ditampilkan.");
+            return;
+        }
         let own = id == "pomodoro" || is_stat(id) && id != "net";
         section(ui, if own { "Warna lainnya" } else { "Warna" });
         self.color_rows(ui, id, paint::roles(id));
@@ -964,6 +985,186 @@ impl App {
         note(ui, "Riwayatnya hanya ada di komputer ini dan terkunci dengan akun Windows-mu. Salinan yang ditandai rahasia, misalnya dari pengelola kata sandi, tidak direkam.");
     }
 
+    fn work_page(&mut self, ui: &mut Ui) {
+        if let Some(folder) = self.picked.as_ref().and_then(|p| p.try_recv().ok()) {
+            self.picked = None;
+            if !self.cfg.work.folders.contains(&folder) {
+                self.cfg.work.folders.push(folder);
+            }
+        }
+        let pomodoro = self.cfg.runs("pomodoro");
+        let work = &mut self.cfg.work;
+        section(ui, "Perekam");
+        card(ui, |ui| {
+            row(ui, "Mulai bersama Pomodoro", "Rekaman menyala sendiri begitu fase fokus dimulai", |ui| {
+                switch(ui, &mut work.with_pomodoro);
+            });
+            row(ui, "Nyalakan Pomodoro saat mulai", if pomodoro { "" } else { "Modul Pomodoro perlu ditampilkan dulu" }, |ui| {
+                switch(ui, &mut work.start_timer);
+            });
+            row(ui, "Selesai sendiri setelah pergi", "Waktu perginya tidak ikut dihitung", |ui| {
+                slider(ui, &mut work.stop_after, 5..=240, " menit");
+            });
+            row(ui, "Catat juga judul jendela", "Di browser, itu berarti nama halaman yang kamu buka", |ui| {
+                switch(ui, &mut work.titles);
+            });
+        });
+        note(ui, "Kapan kamu dianggap diam mengikuti setelan cek aktivitas di halaman Pomodoro.");
+
+        section(ui, "Penjaga fokus");
+        card(ui, |ui| {
+            row(ui, "Tahan aplikasi pengganggu", "Diminimalkan selama timer fokus berjalan, tidak pernah ditutup", |ui| {
+                switch(ui, &mut work.block);
+            });
+            if work.block {
+                row(ui, "Juga di luar timer fokus", "Selama Mode Kerja merekam", |ui| {
+                    switch(ui, &mut work.block_always);
+                });
+                let mut removed = None;
+                for (name, k) in work.block_apps.iter().zip(0..) {
+                    row(ui, &friendly(name), "Aplikasi", |ui| {
+                        if ui.push_id(("app", k), |ui| icon_button(ui, '\u{E74D}', "Hapus")).inner {
+                            removed = Some(k);
+                        }
+                    });
+                }
+                if let Some(k) = removed {
+                    work.block_apps.remove(k);
+                }
+                row(ui, "Tambah aplikasi", "Pilih dari yang sedang terbuka", |ui| {
+                    ComboBox::from_id_salt("block").selected_text("Pilih aplikasi").height(260.0).show_ui(ui, |ui| {
+                        let mut open = platform::open_apps();
+                        open.sort();
+                        open.dedup();
+                        open.retain(|n| !work.block_apps.contains(n));
+                        for name in &open {
+                            if ui.selectable_label(false, friendly(name)).clicked() {
+                                work.block_apps.push(name.clone());
+                            }
+                        }
+                    });
+                });
+                let mut words = work.block_words.join(", ");
+                row(ui, "Kata di judul jendela", "Pisahkan dengan koma. Cocok untuk situs, misalnya YouTube", |ui| {
+                    if field(ui, &mut words, "YouTube, Instagram", 240.0).changed() {
+                        work.block_words = words.split(',').map(|w| w.trim_start().to_string()).collect();
+                    }
+                });
+            }
+        });
+        if work.block && work.block_apps.is_empty() && work.block_words.iter().all(|w| w.trim().is_empty()) {
+            note(ui, "Belum ada yang ditahan. Tambahkan aplikasi atau kata dulu.");
+        }
+
+        section(ui, "Folder proyek");
+        let mut removed = None;
+        card(ui, |ui| {
+            for (folder, k) in work.folders.iter().zip(0..) {
+                row(ui, folder, "", |ui| {
+                    if ui.push_id(("folder", k), |ui| icon_button(ui, '\u{E74D}', "Hapus dari daftar")).inner {
+                        removed = Some(k);
+                    }
+                });
+            }
+            row(ui, "Hitung commit git", "Folder proyeknya, atau folder yang berisi beberapa proyek", |ui| {
+                if button(ui, "Tambah folder") && self.picked.is_none() {
+                    self.picked = Some(platform::pick_folder());
+                }
+            });
+        });
+        if let Some(k) = removed {
+            work.folders.remove(k);
+        }
+
+        section(ui, "Catatan");
+        let days = journal::days(&journal::folder());
+        card(ui, |ui| {
+            let sure = egui::Id::new("hapus-kerja");
+            let asked = ui.data(|d| d.get_temp::<bool>(sure)).unwrap_or(false);
+            let detail = if asked { "Semua sesi akan hilang dan tidak bisa dikembalikan. Yakin?" } else { "Tersimpan di folder kerja, di sebelah aplikasi" };
+            row(ui, &format!("{days} hari tercatat"), detail, |ui| {
+                if asked {
+                    let bad = Palette::of(ui).bad;
+                    if ui.button(egui::RichText::new("Ya, hapus").color(bad)).clicked() {
+                        let _ = journal::clear(&journal::folder());
+                        ui.data_mut(|d| d.insert_temp(sure, false));
+                    }
+                    if button(ui, "Batal") {
+                        ui.data_mut(|d| d.insert_temp(sure, false));
+                    }
+                } else if days > 0 && button(ui, "Hapus semua…") {
+                    ui.data_mut(|d| d.insert_temp(sure, true));
+                }
+            });
+        });
+        note(ui, "Yang dicatat: lama dan seringnya tiap aplikasi dipakai, data internet seluruh laptop, lama mikrofon menyala, tugas yang selesai, file yang diunduh, dan jumlah commit. Ketikan, isi layar, dan kata sandi tidak pernah dibaca, dan catatannya tidak dikirim ke mana pun.");
+    }
+
+    fn shelf_page(&mut self, ui: &mut Ui) {
+        section(ui, "Perilaku");
+        let shelf = &mut self.cfg.shelf;
+        card(ui, |ui| {
+            row(ui, "Tetap terbuka saat pindah aplikasi", "Supaya isinya bisa diseret ke aplikasi lain. Tutup dengan tombol X", |ui| {
+                switch(ui, &mut shelf.stay_open);
+            });
+            row(ui, "Hapus dari rak setelah dilempar", "File aslinya tetap ada di tempatnya", |ui| {
+                switch(ui, &mut shelf.remove_after);
+            });
+        });
+        section(ui, "Gambar dari web");
+        card(ui, |ui| {
+            row(ui, "Ubah WebP dan AVIF menjadi PNG", "Karena banyak aplikasi belum bisa membukanya", |ui| {
+                switch(ui, &mut shelf.to_png);
+            });
+            row(ui, "Ambil gambar dari alamatnya", "Dipakai kalau browser hanya memberi alamat gambar yang kamu seret", |ui| {
+                switch(ui, &mut shelf.fetch);
+            });
+        });
+        note(ui, "File di komputer hanya dicatat letaknya, tidak disalin. Yang datang dari web atau dari file zip disimpan di folder rak sampai kamu menghapusnya dari sana. Aplikasi yang berjalan sebagai administrator tidak bisa menerima seretan, karena dibatasi Windows.");
+    }
+
+    fn smart_page(&mut self, ui: &mut Ui) {
+        section(ui, "Yang dijaga");
+        let visible: Vec<&str> = WATCHABLE.into_iter().filter(|id| self.cfg.shows(id)).collect();
+        let smart = &mut self.cfg.smart;
+        card(ui, |ui| {
+            for id in WATCHABLE {
+                let name = self.modules.iter().find(|m| m.id() == id).map_or("", |m| m.name());
+                let detail = match id {
+                    _ if visible.contains(&id) => "Sudah menyala sebagai modul sendiri",
+                    "weather" => "Mengambil data dari Open-Meteo, dan muncul lebih dulu kalau mau hujan",
+                    "battery" => "Muncul saat diisi, dan saat tinggal 20%",
+                    "work" => "Ikut menyalakan perekamnya, sesuai setelan Mode Kerja",
+                    "guard" => "Memantau RAM dan prosesor terus-menerus",
+                    "quake" => "Mengambil data dari BMKG",
+                    "prayer" => "Muncul 15 menit sebelum waktunya",
+                    _ => "",
+                };
+                let mut on = smart.watch.iter().any(|w| w == id) || visible.contains(&id);
+                row(ui, name, detail, |ui| {
+                    ui.add_enabled_ui(!visible.contains(&id), |ui| {
+                        if ui.push_id(id, |ui| switch(ui, &mut on)).inner.changed() {
+                            smart.watch.retain(|w| w != id);
+                            if on {
+                                smart.watch.push(id.into());
+                            }
+                        }
+                    });
+                });
+            }
+        });
+        section(ui, "Perilaku");
+        card(ui, |ui| {
+            row(ui, "Lewati yang sudah tampil", "Modul yang punya tempat sendiri di taskbar tidak ditampilkan dua kali", |ui| {
+                switch(ui, &mut smart.skip_visible);
+            });
+            row(ui, "Tahan pilihan dari roda mouse", "Gulir di atas modulnya untuk memilih sendiri", |ui| {
+                slider(ui, &mut smart.hold, 5..=120, " detik");
+            });
+        });
+        note(ui, "Urutannya: gempa dekat, baterai lemah, laptop berat, hujan sebentar lagi, waktu salat, mikrofon menyala, tugas yang waktunya tiba, Pomodoro, stopwatch, lagu, Mode Kerja, lalu sisanya. Kalau tidak ada apa-apa, tanggal yang tampil.");
+    }
+
     fn privacy_page(&mut self, ui: &mut Ui) {
         section(ui, "Perilaku");
         let privacy = &mut self.cfg.privacy;
@@ -1145,6 +1346,34 @@ impl App {
             });
             row(ui, "Lanjut otomatis", "Fase berikutnya berjalan tanpa diklik", |ui| {
                 switch(ui, &mut p.auto_start);
+            });
+        });
+
+        section(ui, "Cek aktivitas");
+        card(ui, |ui| {
+            row(ui, "Jeda kalau kamu pergi", "Waktu diamnya tidak dihitung sebagai fokus", |ui| {
+                switch(ui, &mut p.idle_check);
+            });
+            row(ui, "Batas diam", "Tanpa sentuhan mouse maupun keyboard. Dipakai juga oleh Mode Kerja", |ui| {
+                slider(ui, &mut p.idle_minutes, 1..=60, " menit");
+            });
+            row(ui, "Menonton video tetap dihitung", "Selama ada video yang menahan layar tetap menyala", |ui| {
+                switch(ui, &mut p.allow_video);
+            });
+            row(ui, "Rapat tetap dihitung", "Selama mikrofon dipakai aplikasi mana pun", |ui| {
+                switch(ui, &mut p.allow_meeting);
+            });
+            if p.idle_check {
+                row(ui, "Lanjut sendiri saat kamu kembali", "Kalau mati, tekan Mulai untuk melanjutkan", |ui| {
+                    switch(ui, &mut p.resume);
+                });
+            }
+        });
+
+        section(ui, "Pop-up");
+        card(ui, |ui| {
+            row(ui, "Buka saat mouse diarahkan", "Berisi tombol, tugas yang sedang difokuskan, dan grafik seminggu", |ui| {
+                switch(ui, &mut p.open_on_hover);
             });
         });
 

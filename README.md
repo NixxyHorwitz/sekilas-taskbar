@@ -35,7 +35,10 @@ File exe-nya belum ditandatangani, jadi Windows SmartScreen mungkin bertanya saa
 | Volume dan mikrofon | Penggeser, volume per aplikasi, dan senyap |
 | To-do dan catatan | Daftar yang bisa langsung diisi, dengan pengingat dari kalimat biasa seperti "besok jam 9 kirim laporan" |
 | Clipboard | Semua yang pernah disalin, termasuk gambar dan file, untuk dicari dan ditempel lagi |
-| Pomodoro | Mulai atau jeda, dengan enam gaya dan bunyi saat berganti fase |
+| Rak file | Tempat singgah untuk file, foto dari web, tautan, dan teks yang diseret |
+| Mode Kerja | Rangkuman sesi kerja hari ini dan seminggu, dan tombol mulainya |
+| Modul Pintar | Membuka modul yang sedang ditampilkannya |
+| Pomodoro | Mulai atau jeda, dengan enam gaya dan bunyi saat berganti fase. Arahkan mouse untuk membuka detailnya |
 | CPU, RAM, GPU, suhu GPU, penyimpanan, baterai, internet | Pop-up detail |
 | Kipas | Berputar mengikuti RPM asli, dengan pop-up detail |
 | Kalender | Kalender sebulan |
@@ -51,6 +54,11 @@ File exe-nya belum ditandatangani, jadi Windows SmartScreen mungkin bertanya saa
 - **Gabungkan.** Seret modul ke atas modul lain, tahan sebentar, lalu lepas. Hasilnya laci, atau tampilan sistem yang lebih detail kalau keduanya statistik.
 - **Menu klik kanan yang jelas.** Semua pilihan satu modul terlihat sekaligus, dan perubahannya langsung tampil.
 - **Clipboard yang ingat.** Salinan disimpan 30 hari, juga setelah laptop dimatikan. `Ctrl+Alt+V` menempel yang terakhir dan `Ctrl+Alt+C` membuka riwayatnya; keduanya bisa diganti. Nyalakan modul Clipboard untuk mulai merekam.
+- **Rak file.** Seret apa saja ke modulnya, raknya terbuka sendiri, lalu lempar isinya ke aplikasi lain. Foto dari web tidak perlu diunduh dulu.
+- **Mode Kerja.** Merekam sesi kerja, berdiri sendiri atau bersama Pomodoro, lalu merangkumnya: aplikasi yang paling sering dipakai, data naik dan turun, tugas selesai, sampai commit git. Laporan mingguannya bisa disalin sebagai teks.
+- **Pomodoro yang jujur.** Kalau kamu pergi, timernya menjeda diri, dan waktu fokus tercatat ke tugas yang dipilih. Aplikasi pengganggu bisa ditahan selama fokus.
+- **Modul Pintar.** Satu tempat yang isinya berganti ke yang sedang penting. Cocok untuk taskbar yang sempit.
+- **Hemat baterai.** Tanpa charger, animasi berhenti dan pembacaan data melambat.
 - **Cuaca yang hidup.** Hujan, angin, awan, petir, dan bintang bergerak di pop-up sesuai cuacanya, dan ikon di taskbar ikut bergerak. Berhenti sendiri saat ada layar penuh atau penghemat baterai menyala.
 - **Warna bebas.** Setiap warna di setiap modul bisa diganti, satu per satu atau sekaligus.
 - **Cuaca sampai kecamatan.** Cari nama kota atau kecamatan, atau tempel koordinat dari Google Maps.
@@ -70,9 +78,12 @@ Sekilas tidak punya akun, iklan, atau pelacakan. Setelan, tugas, dan catatan han
 - **OpenStreetMap**, dengan nama tempat yang kamu cari di halaman cuaca.
 - **LRCLIB**, dengan judul, penyanyi, album, dan durasi lagu, kalau lirik berjalan dinyalakan. Awalnya mati, dan lagu dari browser punya izin sendiri.
 - **BMKG**, untuk mengambil daftar gempa, kalau info gempa menyala. Jaraknya dihitung di komputer, jadi lokasi tidak dikirim.
+- **Situs asal gambar**, kalau gambar yang diseret ke rak hanya berupa alamat. Bisa dimatikan di halaman rak file.
 - **GitHub**, dua kali sehari untuk memeriksa versi baru. Bisa dimatikan di **Umum > Pembaruan**.
 
 Riwayat clipboard tidak pernah dikirim ke mana pun dan dienkripsi dengan akun Windows pengguna. Salinan yang ditandai rahasia, misalnya dari pengelola kata sandi, tidak direkam.
+
+Mode Kerja hanya merekam selama dinyalakan: nama aplikasi, lama pemakaiannya, jumlah data internet, dan hal serupa. Ketikan, isi layar, dan kata sandi tidak pernah dibaca, dan judul jendela baru dicatat kalau diizinkan. Rekamannya hanya disimpan di komputer dan bisa dihapus kapan saja.
 
 Penanda mikrofon dan kamera hanya membaca catatan pemakaian milik Windows, tanpa pernah membuka mikrofon atau kameranya.
 
@@ -82,12 +93,14 @@ File pembaruan harus cocok dengan SHA-256 yang dicatat GitHub sebelum dijalankan
 
 - RPM kipas dibaca dari driver ASUS (`\\.\ATKACPI`) dengan perintah baca saja, jadi kecepatan kipas tidak pernah diubah. Di laptop merek lain modul ini kosong.
 - Info gempa bukan peringatan dini. Datanya baru ada setelah BMKG menerbitkannya.
+- Rak file tidak bisa melempar ke aplikasi yang berjalan sebagai administrator, karena dibatasi Windows, atau ke aplikasi yang memang tidak menerima seretan.
+- Data naik dan turun di Mode Kerja dihitung untuk seluruh laptop, bukan per aplikasi.
 - Lirik hanya muncul untuk lagu yang tersedia di LRCLIB.
 - Widget menempel ke taskbar milik Windows Explorer, jadi pembaruan besar Windows bisa saja mengubah perilakunya.
 
 ## File dan perintah
 
-Data ada di sebelah exe, yaitu `%LOCALAPPDATA%\Programs\Sekilas`: `config.toml` untuk setelan, `todo.json` untuk tugas dan catatan, `riwayat.json` untuk menit fokus per hari, dan folder `clipboard` untuk riwayat salinan.
+Data ada di sebelah exe, yaitu `%LOCALAPPDATA%\Programs\Sekilas`: `config.toml` untuk setelan, `todo.json` untuk tugas dan catatan, `riwayat.json` untuk menit fokus per hari, folder `clipboard` untuk riwayat salinan, `kerja` untuk rekaman Mode Kerja, dan `rak` untuk isi rak yang berasal dari web.
 
 | Perintah | Yang berjalan |
 | --- | --- |
@@ -121,6 +134,8 @@ Hasilnya di `target/release/sekilas.exe`. Visual Studio tidak diperlukan. Bebera
 | `src/paint.rs` | Peran warna tiap modul dan warna pilihan pengguna |
 | `src/modules/` | Data dan perilaku tiap modul |
 | `src/clips/` | Perekam clipboard, penyimpanannya, dan shortcut |
+| `src/work/` | Perekam Mode Kerja, catatannya, dan laporan |
+| `src/shelf/` | Isi rak file, dan seret masuk serta keluar |
 | `src/popup/` | Pop-up dan menu klik kanan |
 | `src/settings/` | Aplikasi pengaturan dengan egui |
 | `src/update.rs`, `src/install.rs` | Pembaruan dan pemasangan |

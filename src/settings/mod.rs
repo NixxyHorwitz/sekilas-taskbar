@@ -72,6 +72,8 @@ struct App {
     frame: Instant,
     logo: Option<TextureHandle>,
     confirm_reset: bool,
+    /// Folder proyek yang sedang dipilih di jendela Windows.
+    picked: Option<std::sync::mpsc::Receiver<String>>,
     /// Halaman baru saja diganti, jadi mulai lagi dari atas.
     to_top: bool,
 }
@@ -104,6 +106,9 @@ fn about(id: &str) -> &'static str {
         "guard" => "Memberi tahu kenapa laptop berat, dan membantu membereskannya",
         "privacy" => "Tanda saat mikrofon atau kamera dipakai, dan oleh siapa",
         "clipboard" => "Semua yang disalin, termasuk gambar, tersimpan dan bisa ditempel lagi",
+        "work" => "Merekam sesi kerjamu dan merangkumnya, harian maupun mingguan",
+        "shelf" => "Tempat singgah untuk file, foto, tautan, dan teks yang diseret",
+        "smart" => "Satu tempat yang isinya berganti ke yang sedang penting",
         "quake" => "Gempa terbaru dari BMKG dan jaraknya dari kotamu",
         _ => "",
     }
@@ -147,6 +152,7 @@ impl App {
             frame: Instant::now(),
             logo,
             confirm_reset: false,
+            picked: None,
             to_top: true,
         };
         // Membuka Sekilas dari Start berarti pengguna ingin widgetnya tampil juga.
@@ -227,6 +233,11 @@ impl App {
         for module in &mut self.modules {
             module.tick(&all);
         }
+        // Pratinjau Modul Pintar tidak peduli apa saja yang sudah tampil.
+        all.smart = crate::config::SmartConfig { skip_visible: false, watch: Vec::new(), ..self.cfg.smart.clone() };
+        all.modules = self.cfg.smart.watch.clone();
+        all.modules.push(modules::smart::ID.into());
+        modules::smart::weigh(&mut self.modules, &all);
     }
 
     fn save_book(&mut self) {

@@ -741,6 +741,15 @@ impl Module for Media {
         self.track.lock().unwrap().clone().map_or(Vec::new(), |track| show(track, cfg, detail))
     }
 
+    fn rank(&self, cfg: &Config) -> u8 {
+        let playing = self.track.lock().unwrap().as_ref().map(|t| t.playing);
+        match playing {
+            Some(true) => 40,
+            Some(false) if !self.resting(cfg) => 13,
+            _ => 0,
+        }
+    }
+
     fn styles(&self) -> &'static [Style] {
         STYLES
     }
@@ -764,14 +773,14 @@ impl Module for Media {
     }
 
     fn tick(&mut self, cfg: &Config) -> Option<Notice> {
-        if self.worker.is_none() && cfg.shows(self.id()) {
+        if self.worker.is_none() && cfg.runs(self.id()) {
             let (sender, inbox) = channel();
             let (shared, own_sender) = (self.track.clone(), sender.clone());
             std::thread::spawn(move || run(&shared, &own_sender, &inbox));
             self.worker = Some(sender);
         }
         // Jendela pengaturan hanya butuh pratinjau, jadi tidak ikut bertanya ke internet.
-        let lyrics = (cfg.media.lyrics && cfg.shows(self.id()) && !platform::is_settings(), cfg.media.lyrics_browser);
+        let lyrics = (cfg.media.lyrics && cfg.runs(self.id()) && !platform::is_settings(), cfg.media.lyrics_browser);
         if let Some(worker) = self.worker.as_ref().filter(|_| lyrics != self.lyrics) {
             let _ = worker.send(Message::Lyrics(lyrics.0, lyrics.1));
             self.lyrics = lyrics;

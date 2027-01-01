@@ -9,11 +9,13 @@ use crate::clips::Job;
 use crate::config::{Config, Display, ZOOM};
 use crate::layout::{Space, Spot};
 use crate::lineup::Lineup;
-use crate::modules::{self, Clicked, Element, Module, clipboard};
+use crate::modules::{self, Clicked, Element, Module, clipboard, shelf, smart};
 use crate::popup::menu::{Command, MenuPanel};
 use crate::popup::update::UpdatePanel;
 use crate::popup::{Key, Panel, Popup, Response};
 use crate::render::{Fold, Hit, Icon, TARGET, Theme, Widths};
+use crate::shelf::catch::{self, Catcher, Event};
+use crate::shelf::{Item, throw};
 use crate::taskbar::{self, Taskbar};
 use crate::paint::Coat;
 use crate::platform;
@@ -25,10 +27,11 @@ use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -180,6 +183,8 @@ struct Slot {
     hover: Option<u32>,
     touch: Touch,
     dirty: bool,
+    /// Jendelanya sedang menerima yang diseret ke rak.
+    catches: bool,
     /// Kartu jam lipat sebelum berganti, dan kapan mulai jatuh.
     fold: Option<(Vec<String>, Instant)>,
     /// Berapa kali digambar, untuk mencari yang boros.
@@ -250,6 +255,7 @@ impl App {
         });
         let modules = modules::all(&cfg);
         let light = platform::taskbar_is_light();
+        platform::look_for_power(&cfg.saver);
         Some(Self {
             main,
             bar: None,
@@ -280,13 +286,18 @@ impl App {
         if self.ticks % SLOW_EVERY == 0 {
             self.light = platform::taskbar_is_light();
             self.fullscreen = platform::look_for_cover();
+            platform::look_for_power(&self.cfg.saver);
             self.reload_config();
             self.look_for_update();
         }
         if let Some(popup) = &mut self.popup {
             // Jaga-jaga kalau pemberitahuan pindah window terlewat.
             if popup.focused && unsafe { GetForegroundWindow() } != popup.hwnd {
-                self.close_popup();
+                if popup.sticky() || throw::is_throwing() {
+                    popup.focused = false;
+                } else {
+                    self.close_popup();
+                }
             } else if popup.pinned && popup.blink() {
                 self.show_popup();
             }
@@ -324,6 +335,42 @@ impl App {
                     popup.invited = true;
                 }
             }
+        }
+    }
+
+    /// Ada yang diseret di atas rak, baik di taskbar maupun di pop-upnya.
+    fn catch(&mut self, hwnd: HWND, event: Event) {
+        let Some(owner) = self.modules.iter().position(|m| m.id() == shelf::ID) else { return };
+        let Some(shelf) = self.modules[owner].shelf().cloned() else { return };
+        match event {
+            Event::Enter => {
+                shelf.open();
+                shelf.change(|rack| rack.over = true);
+                if let Some(slot) = self.slot_of(hwnd)
+                    && !self.popup.as_ref().is_some_and(Popup::catches)
+                {
+                    self.open_popup(slot, owner, false);
+                }
+            }
+            Event::Leave => shelf.change(|rack| rack.over = false),
+            Event::Drop(found) => {
+                shelf.change(|rack| rack.over = false);
+                shelf.take(found, &self.cfg);
+            }
+        }
+        self.update();
+    }
+
+    /// Isi rak selesai dilempar.
+    fn thrown(&mut self, items: &[Item], accepted: bool) {
+        if accepted && self.cfg.shelf.remove_after
+            && let Some(shelf) = self.modules.iter().find_map(|m| m.shelf())
+        {
+            shelf.send(crate::shelf::Job::Remove(items.iter().map(|i| i.id).collect()));
+        }
+        // Mouse-nya sekarang ada di aplikasi lain.
+        if self.popup.as_mut().is_some_and(|p| p.mouse_move(-1, -1)) {
+            self.show_popup();
         }
     }
 
@@ -366,6 +413,7 @@ impl App {
                 platform::notify(self.main, &notice.title, &notice.body, notice.silent);
             }
         }
+        smart::weigh(&mut self.modules, &self.cfg);
         self.refresh();
     }
 
@@ -414,6 +462,7 @@ impl App {
                     && old != new
                     && !self.fullscreen
                     && platform::animations()
+                    && !platform::still()
                 {
                     slot.fold = Some((old, Instant::now()));
                     unsafe { SetTimer(self.main, FOLD, MOTION_MS, None) };
@@ -421,7 +470,7 @@ impl App {
                 slot.dirty |= new_theme || zoom != slot.zoom || levels.get(level) != slot.levels.get(level);
                 (slot.levels, slot.zoom) = (levels, zoom);
             }
-            let coat = Coat::of(&self.cfg, self.modules[index].id());
+            let coat = Coat::of(&self.cfg, self.modules[smart::owner(&self.modules, index)].id());
             slot.dirty |= new_bar || coat != slot.coat;
             slot.coat = coat;
         }
@@ -446,7 +495,7 @@ impl App {
 
     /// Menyalakan timer animasi hanya selama ada yang bergerak dan terlihat.
     fn animate(&mut self) {
-        let pace = if self.fullscreen { None } else { self.pace() };
+        let pace = if self.fullscreen || platform::still() { None } else { self.pace() };
         if pace == self.frame.map(|f| f.1) {
             return;
         }
@@ -558,6 +607,9 @@ impl App {
 
     fn show(&mut self, index: usize, spot: Option<Spot>) {
         let Some(bar) = self.bar else { return };
+        let id = self.modules[index].id();
+        let holder = self.cfg.container(shelf::ID);
+        let catches = id == shelf::ID || holder == Some(id) || id == smart::ID && self.cfg.runs(shelf::ID);
         let slot = &mut self.slots[index];
         // Selama digeser, pilihan tingkatnya bisa berkurang di tengah jalan.
         let spot = spot.filter(|_| !slot.levels.is_empty()).map(|s| Spot { level: s.level.min(slot.levels.len() - 1), ..s });
@@ -573,6 +625,13 @@ impl App {
                 let Ok(hwnd) = create_widget(bar.hwnd) else { return };
                 slot.hwnd = hwnd;
                 slot.spot = None;
+                slot.catches = false;
+            }
+            if slot.catches != catches {
+                slot.catches = catches && Catcher::attach(slot.hwnd, caught);
+                if !catches {
+                    catch::release(slot.hwnd);
+                }
             }
             let resized = slot.spot.is_none_or(|old| old.width != spot.width || old.level != spot.level);
             if slot.dirty || resized {
@@ -654,6 +713,9 @@ impl App {
             popup.owner = owner;
             popup.refresh(&self.modules, &self.cfg);
         }
+        if self.popup.as_ref().is_some_and(Popup::catches) {
+            Catcher::attach(hwnd, caught);
+        }
         self.show_popup();
         if pinned {
             self.pin_popup();
@@ -707,6 +769,9 @@ impl App {
     fn close_popup(&mut self) {
         if let Some(popup) = self.popup.take() {
             self.closed = Some((popup.slot, Instant::now()));
+            if popup.catches() {
+                catch::release(popup.hwnd);
+            }
             let _ = unsafe { DestroyWindow(popup.hwnd) };
         }
     }
@@ -763,7 +828,7 @@ impl App {
             let _ = unsafe { GetWindowRect(self.slots[index].hwnd, &mut widget) };
             let pointed = hit(&self.slots[index], cursor.x - widget.left).map(|h| h.action);
             if self.opens_on_hover(index, pointed) && self.popup.is_none() && self.drag.is_none() && inside(self.slots[index].hwnd) {
-                self.open_popup(index, index, false);
+                self.open_popup(index, smart::owner(&self.modules, index), false);
                 return;
             }
         }
@@ -785,7 +850,7 @@ impl App {
     }
 
     fn opens_on_hover(&self, index: usize, action: Option<u32>) -> bool {
-        action.is_some_and(|action| self.modules[index].popup_on_hover(action, &self.cfg))
+        action.is_some_and(|action| self.modules[smart::owner(&self.modules, index)].popup_on_hover(action, &self.cfg))
     }
 
     fn slot_of(&self, hwnd: HWND) -> Option<usize> {
@@ -911,10 +976,15 @@ impl App {
         }
         let slot = &self.slots[drag.slot];
         let Some(hit) = hit(slot, x) else { return };
-        let clicked = self.modules[drag.slot].click(hit.action, &self.cfg);
+        let owner = smart::owner(&self.modules, drag.slot);
+        let mut clicked = self.modules[owner].click(hit.action, &self.cfg);
+        // Yang tidak punya pop-up cukup dibuka pengaturannya.
+        if owner != drag.slot && matches!(clicked, Clicked::OpenPopup) && self.modules[owner].popup(&self.cfg).is_none() {
+            clicked = Clicked::OpenSettings;
+        }
         self.waiting = None;
         match clicked {
-            Clicked::OpenSettings => platform::open_settings(self.modules[drag.slot].id()),
+            Clicked::OpenSettings => platform::open_settings(self.modules[owner].id()),
             Clicked::OpenPopup => {
                 let shown = self.popup.as_ref().filter(|p| p.slot == drag.slot).map(|p| p.pinned);
                 let just_closed =
@@ -924,7 +994,7 @@ impl App {
                     // Sudah terbuka karena ditunjuk mouse, jadi cukup ditahan.
                     Some(false) => self.pin_popup(),
                     None if just_closed => {}
-                    None => self.open_popup(drag.slot, drag.slot, true),
+                    None => self.open_popup(drag.slot, owner, true),
                 }
                 self.closed = None;
             }
@@ -1032,6 +1102,8 @@ mod test_input {
     pub const WM_TEST: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 11;
     /// Menulis letak semua modul dan bagian pop-up ke `uji.txt`.
     pub const WM_DUMP: u32 = WM_TEST + 1;
+    /// Seretan buatan ke jendela di `wparam`, dengan isi dari `uji-seret.txt`.
+    pub const WM_LURE: u32 = WM_TEST + 2;
     pub static CURSOR: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 }
 
@@ -1049,6 +1121,11 @@ fn watch_leave(hwnd: HWND) {
 
 fn hit(slot: &Slot, x: i32) -> Option<Hit> {
     slot.hits.iter().find(|h| (h.left..h.right).contains(&x)).copied()
+}
+
+/// Dipanggil penerima seretan, selalu di thread ini juga.
+fn caught(hwnd: HWND, event: Event) {
+    with_app(|app| app.catch(hwnd, event));
 }
 
 fn config_warning(owner: HWND, error: &str) {
@@ -1113,6 +1190,18 @@ extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             watch_leave(hwnd);
             // Bit pertama di `wparam` berarti tombol kiri sedang ditekan.
             let pressed = wparam.0 & 1 != 0;
+            let lifted = with_app(|app| {
+                let distance = app.theme.whole_px(DRAG_START);
+                let items = app.popup.as_mut().filter(|_| pressed)?.lift(x, y, distance)?;
+                Some((app.main, items))
+            });
+            // Kalau tombolnya keburu dilepas, Windows akan langsung menjatuhkannya di bawah mouse.
+            if let Some((owner, items)) = lifted.flatten().filter(|_| unsafe { GetKeyState(VK_LBUTTON.0.into()) } < 0) {
+                // Baru kembali setelah dilepas, dan selama itu tick tetap jalan.
+                let accepted = throw::throw(owner, &items);
+                with_app(|app| app.thrown(&items, accepted));
+                return LRESULT(0);
+            }
             with_app(|app| {
                 let Some(popup) = &mut app.popup else { return };
                 let freed = !pressed && popup.let_go();
@@ -1126,6 +1215,9 @@ extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         }
         WM_LBUTTONUP => {
             with_app(|app| {
+                if let Some(response) = app.popup.as_mut().and_then(Popup::drop_lift) {
+                    app.respond(response);
+                }
                 if app.popup.as_mut().is_some_and(Popup::let_go) {
                     app.show_popup();
                 }
@@ -1207,7 +1299,10 @@ extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         }
         WM_ACTIVATE => {
             with_app(|app| {
-                if app.popup.as_ref().is_some_and(|p| p.hwnd == hwnd) {
+                let Some(popup) = app.popup.as_mut().filter(|p| p.hwnd == hwnd) else { return };
+                if popup.sticky() || throw::is_throwing() {
+                    popup.focused = false;
+                } else {
                     app.close_popup();
                 }
             });
@@ -1254,6 +1349,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         test_input::WM_DUMP => {
             with_app(|app| app.dump());
         }
+        #[cfg(debug_assertions)]
+        test_input::WM_LURE => crate::shelf::catch::pretend(HWND(wparam.0 as *mut _), lparam.0),
         WM_CLOSE => unsafe { PostQuitMessage(0) },
         platform::WM_TRAY => {
             let event = lparam.0 as u32;
@@ -1306,6 +1403,8 @@ pub fn run(just_installed: bool) -> Result<()> {
         return Ok(());
     }
     unsafe {
+        // Syarat untuk menerima dan melempar seretan. Thread ini tidak boleh memakai COM dengan cara lain.
+        let _ = OleInitialize(None);
         let _mutex = CreateMutexW(None, true, INSTANCE)?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if let Ok(running) = FindWindowW(MAIN_CLASS, None) {

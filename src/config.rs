@@ -32,6 +32,10 @@ pub struct Config {
     pub privacy: PrivacyConfig,
     pub quake: QuakeConfig,
     pub clipboard: ClipboardConfig,
+    pub work: WorkConfig,
+    pub shelf: ShelfConfig,
+    pub smart: SmartConfig,
+    pub saver: SaverConfig,
     /// Jarak antar modul, dalam piksel pada skala 100%.
     pub gap: i32,
     /// Modul dirapatkan, dipindah sisi, dan dilebarkan sendiri sesuai ruang yang ada.
@@ -109,7 +113,7 @@ pub fn is_stat(id: &str) -> bool {
 pub fn accepts(container: &str, id: &str) -> bool {
     match container {
         SYSTEM => is_stat(id),
-        _ => is_drawer(container) && !is_drawer(id),
+        _ => is_drawer(container) && !is_drawer(id) && id != "smart",
     }
 }
 
@@ -215,6 +219,16 @@ pub struct PomodoroConfig {
     pub chime: Chime,
     /// 0 sampai 100.
     pub volume: u32,
+    /// Timer fokus dijeda kalau mouse dan keyboard diam selama `idle_minutes`.
+    pub idle_check: bool,
+    pub idle_minutes: u32,
+    /// Menonton video dan rapat tetap dihitung walaupun tidak ada yang disentuh.
+    pub allow_video: bool,
+    pub allow_meeting: bool,
+    /// Timer lanjut sendiri begitu pengguna kembali.
+    pub resume: bool,
+    /// Rinciannya terbuka cukup dengan mengarahkan mouse.
+    pub open_on_hover: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -345,6 +359,104 @@ impl Default for ClipboardConfig {
     fn default() -> Self {
         let (paste_shortcut, open_shortcut) = ("Ctrl+Alt+V".into(), "Ctrl+Alt+C".into());
         Self { record: true, background: false, days: 30, show_last: false, paste_shortcut, open_shortcut }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkConfig {
+    /// Mulai merekam sendiri begitu Pomodoro masuk fase fokus.
+    pub with_pomodoro: bool,
+    /// Pomodoro ikut jalan saat Mode Kerja dimulai.
+    pub start_timer: bool,
+    /// Sesinya ditutup sendiri setelah pergi sekian menit.
+    pub stop_after: u32,
+    /// Judul jendela ikut dicatat. Di browser, itu berarti nama halaman yang dibuka.
+    pub titles: bool,
+    /// Folder proyek yang commit git-nya dihitung.
+    pub folders: Vec<String>,
+    /// Aplikasi pengganggu diminimalkan selama fokus.
+    pub block: bool,
+    /// Juga di luar timer fokus, selama Mode Kerja berjalan.
+    pub block_always: bool,
+    /// Nama proses tanpa ".exe".
+    pub block_apps: Vec<String>,
+    /// Kata di judul jendela, misalnya "YouTube".
+    pub block_words: Vec<String>,
+}
+
+impl Default for WorkConfig {
+    fn default() -> Self {
+        Self {
+            with_pomodoro: true,
+            start_timer: false,
+            stop_after: 45,
+            titles: false,
+            folders: Vec::new(),
+            block: false,
+            block_always: false,
+            block_apps: Vec::new(),
+            block_words: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShelfConfig {
+    /// Pop-upnya tetap terbuka saat pindah ke aplikasi lain, supaya isinya bisa dilempar ke sana.
+    pub stay_open: bool,
+    /// Dihapus dari rak begitu diterima aplikasi lain.
+    pub remove_after: bool,
+    /// Mengambil gambar dari internet kalau browser hanya memberi alamatnya.
+    pub fetch: bool,
+    /// WebP dan sejenisnya disimpan sebagai PNG.
+    pub to_png: bool,
+}
+
+impl Default for ShelfConfig {
+    fn default() -> Self {
+        Self { stay_open: true, remove_after: false, fetch: true, to_png: true }
+    }
+}
+
+/// Modul yang bisa dijaga Modul Pintar.
+pub const WATCHABLE: [&str; 12] =
+    ["media", "pomodoro", "todo", "stopwatch", "shelf", "battery", "privacy", "weather", "work", "guard", "prayer", "quake"];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SmartConfig {
+    /// Modul yang ikut dijaga walaupun tidak tampil sendiri.
+    pub watch: Vec<String>,
+    /// Yang sudah punya tempat sendiri di taskbar tidak ditampilkan dua kali.
+    pub skip_visible: bool,
+    /// Lama pilihan dengan roda mouse bertahan, dalam detik.
+    pub hold: u32,
+}
+
+impl Default for SmartConfig {
+    fn default() -> Self {
+        // Yang merekam, memantau terus, atau mengambil data dari internet dipilih sendiri oleh pengguna.
+        let watch = WATCHABLE[..7].iter().map(|id| id.to_string()).collect();
+        Self { watch, skip_visible: true, hold: 20 }
+    }
+}
+
+/// Hemat selama laptop memakai baterai.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SaverConfig {
+    pub on: bool,
+    /// Gerakan terus-menerus dihentikan.
+    pub still: bool,
+    /// Jeda baca statistik selama di baterai, dalam milidetik.
+    pub refresh_ms: u32,
+}
+
+impl Default for SaverConfig {
+    fn default() -> Self {
+        Self { on: true, still: true, refresh_ms: 3000 }
     }
 }
 
@@ -487,6 +599,10 @@ impl Default for Config {
             privacy: PrivacyConfig::default(),
             quake: QuakeConfig::default(),
             clipboard: ClipboardConfig::default(),
+            work: WorkConfig::default(),
+            shelf: ShelfConfig::default(),
+            smart: SmartConfig::default(),
+            saver: SaverConfig::default(),
             gap: 4,
             auto_fit: true,
             drawer: DrawerConfig::default(),
@@ -518,6 +634,12 @@ impl Default for PomodoroConfig {
             sound: true,
             chime: Chime::Bell,
             volume: 70,
+            idle_check: true,
+            idle_minutes: 5,
+            allow_video: true,
+            allow_meeting: true,
+            resume: true,
+            open_on_hover: true,
         }
     }
 }
@@ -596,6 +718,7 @@ impl Config {
         }
         p.rounds = p.rounds.clamp(1, 8);
         p.volume = p.volume.min(100);
+        p.idle_minutes = p.idle_minutes.clamp(1, 60);
         cfg.gap = cfg.gap.clamp(0, 60);
         for position in cfg.positions.values_mut() {
             position.offset = position.offset.clamp(-100, 20_000);
@@ -612,6 +735,9 @@ impl Config {
             display.zoom = display.zoom.clamp(*ZOOM.start(), *ZOOM.end());
         }
         cfg.clipboard.days = cfg.clipboard.days.clamp(1, 365);
+        cfg.work.stop_after = cfg.work.stop_after.clamp(5, 240);
+        cfg.smart.hold = cfg.smart.hold.clamp(5, 600);
+        cfg.saver.refresh_ms = cfg.saver.refresh_ms.clamp(500, 60_000);
         cfg.quake.radius = cfg.quake.radius.clamp(50, 1000);
         for limit in [&mut cfg.guard.ram, &mut cfg.guard.cpu, &mut cfg.guard.disk, &mut cfg.guard.temperature] {
             *limit = (*limit).clamp(50, 99);
@@ -664,6 +790,11 @@ impl Config {
 
     pub fn shows(&self, id: &str) -> bool {
         self.modules.iter().any(|m| m == id)
+    }
+
+    /// Apakah modul ini perlu bekerja: tampil sendiri, atau dijaga Modul Pintar.
+    pub fn runs(&self, id: &str) -> bool {
+        self.shows(id) || self.shows("smart") && self.smart.watch.iter().any(|m| m == id)
     }
 
     pub fn toggle(&mut self, id: &str) {

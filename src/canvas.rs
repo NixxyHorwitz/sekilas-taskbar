@@ -397,7 +397,9 @@ impl Canvas {
                     *total += pixel >> shift & 0xFF;
                 }
             }
-            let color = 0xFF00_0000 | (sum[2] / 4) << 16 | (sum[1] / 4) << 8 | sum[0] / 4;
+            // Warnanya tersimpan sudah dikalikan dengan kepekatannya.
+            let straight = |channel: u32| (channel * 255 / sum[3].max(1)).min(255);
+            let color = (sum[3] / 4) << 24 | straight(sum[2]) << 16 | straight(sum[1]) << 8 | straight(sum[0]);
             (color, rounded(a, radius, x, y))
         });
     }
