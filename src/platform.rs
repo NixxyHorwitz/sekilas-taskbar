@@ -3,7 +3,7 @@
 use crate::config::Config;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -42,6 +42,7 @@ pub const WM_OPENED_AGAIN: u32 = WM_APP + 3;
 pub const WM_RELOAD: u32 = WM_APP + 4;
 
 static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
+static UNSEEN: AtomicBool = AtomicBool::new(false);
 /// Pengganti `WM_WAKE` di jendela pengaturan, yang memakai modul yang sama untuk pratinjau.
 static WAKE_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
@@ -86,10 +87,17 @@ pub fn autostart_enabled() -> bool {
     }
 }
 
-/// Tidak ada gunanya menggambar animasi saat gim atau film sedang layar penuh.
-pub fn fullscreen_app_running() -> bool {
+/// Memeriksa apakah widget sedang tidak terlihat: ada aplikasi layar penuh, atau laptop terkunci.
+pub fn look_for_cover() -> bool {
     let state = unsafe { SHQueryUserNotificationState() };
-    state.is_ok_and(|s| matches!(s, QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE))
+    let covered = state.is_ok_and(|s| matches!(s, QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE | QUNS_NOT_PRESENT));
+    UNSEEN.store(covered, Relaxed);
+    covered
+}
+
+/// Hasil pemeriksaan terakhir, untuk thread latar yang bisa ikut melambat.
+pub fn unseen() -> bool {
+    UNSEEN.load(Relaxed)
 }
 
 /// Menjalankan `exe` tiap kali pengguna masuk, atau berhenti melakukannya.

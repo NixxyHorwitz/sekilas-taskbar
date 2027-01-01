@@ -5,6 +5,7 @@ use crate::canvas::Area;
 use crate::config::Config;
 use crate::modules::{self, Detail, Element, Module};
 use crate::render::{Face, Theme};
+use crate::touch::Touched;
 use windows::Win32::Graphics::Gdi::{DT_CENTER, DT_LEFT};
 
 const WIDTH: f32 = 336.0;
@@ -103,7 +104,14 @@ impl Panel for DrawerPanel {
             let inner = if stretches { room } else { room.min(widths.ideal as f32) };
             let inside = Area { x: a.x + (a.w - inner) / 2.0, w: inner, ..a };
             let hover = p.hover.and_then(|h| (h / TILE_STEP == k).then_some(h % TILE_STEP));
-            for hit in theme.draw_row(p.canvas, &tile.elements, inside, 1.0, hover) {
+            let touched = p.touched.filter(|t| t.action / TILE_STEP == k);
+            theme.touch.set(touched.map(|t| Touched { action: t.action % TILE_STEP, ..t }));
+            let hits = theme.draw_row(p.canvas, &tile.elements, inside, 1.0, hover);
+            theme.touch.set(None);
+            for hit in hits {
+                if Element::is_key(&tile.elements, hit.action) {
+                    p.keys.push(k * TILE_STEP + hit.action);
+                }
                 let area = Area { x: hit.left as f32, w: (hit.right - hit.left) as f32, ..a };
                 p.hits.push((area, k * TILE_STEP + hit.action));
             }

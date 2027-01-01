@@ -23,6 +23,7 @@ mod sound;
 mod store;
 mod taskbar;
 mod timer;
+mod touch;
 mod update;
 mod widget;
 

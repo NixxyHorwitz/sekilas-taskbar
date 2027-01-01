@@ -19,6 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, GetWin
 use windows::core::{PCWSTR, Result, w};
 
 const WATCH_MS: u64 = 400;
+/// Saat taskbar tidak terlihat.
+const UNSEEN_MS: u64 = 1500;
 /// Pembacaan penuh tetap diulang sesekali, untuk perubahan yang tidak menggerakkan window lama.
 const FULL_READ_EVERY: u32 = 20;
 
@@ -118,7 +120,8 @@ pub fn watch_buttons() {
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(WATCH_MS));
+            let pause = if platform::unseen() { UNSEEN_MS } else { WATCH_MS };
+            std::thread::sleep(Duration::from_millis(pause));
         }
     });
 }

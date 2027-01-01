@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
-use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfEntry2, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2};
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::Performance::*;
@@ -54,6 +54,8 @@ pub struct Battery {
 /// Modul yang sumber datanya perlu dibuka. Urutannya menentukan bit di `Sampler::wanted`.
 const SOURCES: [&str; 7] = ["cpu", "gpu", "gpu_temp", "disk", "battery", "net", "fan"];
 
+/// Jeda baca selama taskbar tertutup game atau laptop terkunci. Peringatan tetap berjalan.
+const UNSEEN_PAUSE: Duration = Duration::from_secs(4);
 /// Lama pop-up statistik dianggap masih terbuka sejak terakhir meminta rincian.
 const WATCHED_FOR: Duration = Duration::from_secs(4);
 /// Pembacaan yang disimpan untuk grafik.
@@ -120,7 +122,7 @@ impl Sampler {
     fn run(&self) {
         // Sumber hanya dibuka kalau modulnya dipakai.
         let (mut cpu, mut gpus, mut fan_sensor) = (None, None, None);
-        let (mut traffic, mut fans) = (None, None);
+        let (mut traffic, mut fans) = (Traffic::default(), None);
         let mut serial = 0;
         let mut probe: Option<Probe> = None;
         loop {
@@ -151,7 +153,7 @@ impl Sampler {
                 },
                 disk: if want("disk") { disk_percent(&self.drive.lock().unwrap().clone()) } else { None },
                 battery: if want("battery") { battery() } else { None },
-                net: if want("net") { net_rate(&mut traffic) } else { None },
+                net: if want("net") { traffic.read() } else { None },
                 fans,
             };
             let snapshot = Arc::new(snapshot);
@@ -164,6 +166,9 @@ impl Sampler {
                 }
             }
             let mut pause = Duration::from_millis(refresh.into());
+            if platform::unseen() {
+                pause = pause.max(UNSEEN_PAUSE);
+            }
             if watched {
                 // Beban dihitung dari selisih, jadi pembacaan kedua disegerakan.
                 if probe.is_none() {
@@ -253,27 +258,62 @@ fn battery() -> Option<Battery> {
         })
 }
 
-/// Selisih penghitung semua kartu jaringan fisik sejak pembacaan sebelumnya.
-fn net_rate(previous: &mut Option<(Instant, u64, u64)>) -> Option<(f64, f64)> {
-    let (mut down, mut up) = (0, 0);
+/// Kecepatan internet dari penghitung semua kartu jaringan fisik.
+#[derive(Default)]
+struct Traffic {
+    /// Kartu yang sedang tersambung. Daftar lengkapnya mahal, jadi tidak dicari tiap kali.
+    cards: Vec<u32>,
+    reads: u32,
+    previous: Option<(Instant, u64, u64)>,
+}
+
+/// Kartu jaringan dicari lagi tiap sekian pembacaan.
+const FIND_CARDS_EVERY: u32 = 10;
+
+impl Traffic {
+    fn read(&mut self) -> Option<(f64, f64)> {
+        let known = (self.reads % FIND_CARDS_EVERY != 0).then(|| card_totals(&self.cards)).flatten();
+        self.reads = self.reads.wrapping_add(1);
+        let (down, up) = match known {
+            Some(totals) => totals,
+            None => {
+                let cards = connected_cards()?;
+                // Jumlah dari kartu yang berbeda tidak bisa dibandingkan.
+                if cards != self.cards {
+                    self.previous = None;
+                    self.cards = cards;
+                }
+                card_totals(&self.cards)?
+            }
+        };
+        let now = Instant::now();
+        let (then, old_down, old_up) = self.previous.replace((now, down, up))?;
+        let seconds = now.duration_since(then).as_secs_f64().max(0.001);
+        // Penghitung bisa mundur saat kartu jaringan dimatikan.
+        Some((down.saturating_sub(old_down) as f64 / seconds, up.saturating_sub(old_up) as f64 / seconds))
+    }
+}
+
+/// Jumlah byte turun dan naik. `None` kalau salah satu kartunya sudah terputus.
+fn card_totals(cards: &[u32]) -> Option<(u64, u64)> {
+    cards.iter().try_fold((0, 0), |(down, up), &index| {
+        let mut row = MIB_IF_ROW2 { InterfaceIndex: index, ..Default::default() };
+        unsafe { GetIfEntry2(&mut row) }.ok().ok()?;
+        (row.OperStatus == IfOperStatusUp).then_some((down + row.InOctets, up + row.OutOctets))
+    })
+}
+
+fn connected_cards() -> Option<Vec<u32>> {
     unsafe {
         let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
         GetIfTable2(&mut table).ok().ok()?;
         let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
-        for row in rows {
-            // Bit pertama menandai perangkat keras. Adapter VPN dan virtual akan terhitung dobel.
-            if row.InterfaceAndOperStatusFlags._bitfield & 1 == 1 && row.OperStatus == IfOperStatusUp {
-                down += row.InOctets;
-                up += row.OutOctets;
-            }
-        }
+        // Bit pertama menandai perangkat keras. Adapter VPN dan virtual akan terhitung dobel.
+        let real = |row: &&MIB_IF_ROW2| row.InterfaceAndOperStatusFlags._bitfield & 1 == 1 && row.OperStatus == IfOperStatusUp;
+        let cards = rows.iter().filter(real).map(|row| row.InterfaceIndex).collect();
         FreeMibTable(table.cast());
+        Some(cards)
     }
-    let now = Instant::now();
-    let (then, old_down, old_up) = previous.replace((now, down, up))?;
-    let seconds = now.duration_since(then).as_secs_f64().max(0.001);
-    // Penghitung bisa mundur saat kartu jaringan dimatikan.
-    Some((down.saturating_sub(old_down) as f64 / seconds, up.saturating_sub(old_up) as f64 / seconds))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -609,13 +649,43 @@ mod tests {
         assert!(alert.update(3.0, at(52)));
     }
 
+    /// Lama tiap pembacaan: `cargo test --release sensor_costs -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn sensor_costs() {
+        fn time<T>(name: &str, mut read: impl FnMut() -> T) {
+            let rounds = 20;
+            let mut worst = Duration::ZERO;
+            let mut total = Duration::ZERO;
+            for _ in 0..rounds {
+                std::thread::sleep(Duration::from_millis(100));
+                let start = Instant::now();
+                read();
+                let took = start.elapsed();
+                (total, worst) = (total + took, worst.max(took));
+            }
+            println!("{name}: {:.3} ms, terlama {:.3} ms", total.as_secs_f64() * 1000.0 / f64::from(rounds), worst.as_secs_f64() * 1000.0);
+        }
+        let cpu = CpuCounter::open().unwrap();
+        time("cpu", || cpu.read());
+        time("ram", ram_percent);
+        time("disk", || disk_percent("C"));
+        time("baterai", battery);
+        let mut traffic = Traffic::default();
+        time("internet", || traffic.read());
+        let mut gpus = Gpus::open().unwrap();
+        gpus.costs();
+        time("gpu", || gpus.read(false, false));
+        time("gpu dan suhu", || gpus.read(true, false));
+    }
+
     #[test]
     fn this_computer_answers_the_basic_sensors() {
         assert!(ram_percent().is_some_and(|v| (1.0..=100.0).contains(&v)));
         assert!(disk_percent("C").is_some_and(|v| (1.0..=100.0).contains(&v)));
         assert_eq!(disk_percent("?"), None);
-        let mut previous = None;
-        assert!(net_rate(&mut previous).is_none());
-        assert!(net_rate(&mut previous).is_some_and(|(down, up)| down >= 0.0 && up >= 0.0));
+        let mut traffic = Traffic::default();
+        assert!(traffic.read().is_none());
+        assert!(traffic.read().is_some_and(|(down, up)| down >= 0.0 && up >= 0.0));
     }
 }

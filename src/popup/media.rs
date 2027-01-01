@@ -6,6 +6,7 @@ use crate::config::Config;
 use crate::modules::Module;
 use crate::modules::media::{Clock, Message, NEXT, PLAYER, PREVIOUS, REPEAT, SEEK, SEEK_STEPS, SHUFFLE, SOURCE, Shared, TOGGLE, Track};
 use crate::render::{Face, Theme};
+use crate::touch::Feel;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 use windows::Media::MediaPlaybackAutoRepeatMode as Repeat;
@@ -137,12 +138,16 @@ impl MediaPanel {
     fn paint_controls(&self, p: &mut Painter, column: Area, track: &Track) {
         let theme = p.theme;
         let middle = (column.x + column.w / 2.0, column.y + p.px(CONTROLS));
-        let radius = p.px(14.0);
+        let button = Area::circle(middle.0, middle.1, p.px(14.0));
+        let feel = if track.toggle { p.key(button, TOGGLE) } else { Feel::default() };
+        // Tombol utamanya membesar, dikelilingi cincin cahaya tipis.
+        let radius = p.px(14.0 + 1.5 * feel.glow) * feel.scale();
+        let halo = radius + p.px(4.0) * feel.glow;
+        p.canvas.fill(Area::circle(middle.0, middle.1, halo), halo, theme.ink(feel.back()));
         let disc = Area::circle(middle.0, middle.1, radius);
-        let hover = track.toggle && p.hit(disc, TOGGLE);
-        p.canvas.fill(disc, radius, theme.ink(if hover { 0xFF } else if track.toggle { 0xE8 } else { 0x60 }));
+        p.canvas.fill(disc, radius, theme.ink(if track.toggle { feel.alpha(0xE0) } else { 0x60 }));
         let (glyph, ink) = (if track.playing { '\u{E769}' } else { '\u{E768}' }, if theme.is_light() { 0xFFFFFFFF } else { 0xFF1A1B20 });
-        p.icon(glyph, 12.0, disc, ink);
+        p.icon(glyph, feel.icon(12.0), button, ink);
 
         let repeat = track.repeat.map(|mode| (if mode == Repeat::Track { '\u{E8ED}' } else { '\u{E8EE}' }, mode != Repeat::None));
         let buttons = [
@@ -157,12 +162,10 @@ impl MediaPanel {
                 p.icon(glyph, size, a, theme.ink(0x40));
                 continue;
             }
-            let hover = p.hit(a, action);
-            if hover {
-                p.canvas.fill(a, a.w, theme.ink(0x1C));
-            }
-            let ink = if on { p.accent() } else { theme.ink(if hover { 0xFF } else { 0xC8 }) };
-            p.icon(glyph, size, a, ink);
+            let feel = p.key(a, action);
+            p.key_back(a, a.w, feel);
+            let ink = if on { p.accent() } else { theme.ink(feel.alpha(0xC0)) };
+            p.icon(glyph, feel.icon(size), a, ink);
             if on {
                 p.canvas.fill(Area::circle(a.x + a.w / 2.0, a.y + a.h - p.px(2.5), p.px(1.25)), p.px(1.25), ink);
             }
@@ -211,6 +214,49 @@ impl Panel for MediaPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tombol putar dari biasa, ditunjuk, ditekan, sampai memantul: `cargo test feel_sheet -- --ignored`.
+    #[test]
+    #[ignore]
+    fn feel_sheet() {
+        use crate::canvas::Canvas;
+        use crate::modules::media::{example, show};
+        use crate::modules::{Detail, Element};
+        use crate::touch::Touched;
+        let (w, h) = (300, 150);
+        let states = [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (1.0, 0.5), (1.0, 1.0), (1.0, -0.2)];
+        for (light, name) in [(false, "gelap"), (true, "terang")] {
+            let theme = Theme::new(120, light);
+            let mut text = format!("P3\n{} {}\n255\n", w * 2, h * states.len() as i32);
+            let back: u32 = if light { 0xEEEFF3 } else { 0x1C1D20 };
+            for (glow, press) in states {
+                let touched = Some(Touched { action: TOGGLE, feel: Feel { glow, press } });
+                let mut canvas = Canvas::new(w, h).unwrap();
+                theme.touch.set(touched);
+                let row = Area::new(0.0, 0.0, w as f32, 60.0);
+                theme.draw_row(&mut canvas, &show(example(), &Config::default(), Detail::Full), row, 1.0, None);
+                let row = Area::new(0.0, 80.0, 40.0, 60.0);
+                theme.draw_row(&mut canvas, &[Element::Icon { glyph: '\u{E896}', action: TOGGLE }], row, 1.0, None);
+                let bar = canvas.pixels();
+                let mut canvas = Canvas::new(w, h).unwrap();
+                let mut p = Painter::new(&mut canvas, &theme, None);
+                p.touched = touched;
+                let (sender, _inbox) = std::sync::mpsc::channel();
+                let panel = MediaPanel::new(Shared::default(), sender);
+                panel.paint_controls(&mut p, Area::new(20.0, 10.0, 260.0, 100.0), &example());
+                let popup = canvas.pixels();
+                for y in 0..h as usize {
+                    for p in [&bar, &popup].iter().flat_map(|all| &all[y * w as usize..(y + 1) * w as usize]) {
+                        for s in [16, 8, 0] {
+                            let value = (p >> s & 0xFF) + (back >> s & 0xFF) * (255 - (p >> 24)) / 255;
+                            text += &format!("{} ", value.min(255));
+                        }
+                    }
+                }
+            }
+            std::fs::write(std::env::temp_dir().join(format!("rasa-{name}.ppm")), text).unwrap();
+        }
+    }
 
     #[test]
     fn times_read_like_a_player() {

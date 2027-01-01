@@ -6,6 +6,7 @@ use crate::marks::SAMPLES;
 use crate::modules::{Cell, Element, NOTHING};
 use crate::sky;
 use crate::cover::Cover;
+use crate::touch::{Feel, Touched};
 use std::cell::{Cell as StdCell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,6 +33,8 @@ pub struct Theme {
     pub beat: f32,
     /// Kartu jam lipat yang sedang berganti di modul yang digambar.
     pub fold: Option<Fold>,
+    /// Tombol yang sedang bergerak di modul yang digambar.
+    pub touch: StdCell<Option<Touched>>,
     /// Ukuran modul yang sedang digambar, terhadap ukuran normalnya.
     zoom: StdCell<f32>,
 }
@@ -86,7 +89,7 @@ fn lamp_color(look: &Look, k: usize, lamps: usize) -> u32 {
 
 impl Theme {
     pub fn new(dpi: u32, light: bool) -> Self {
-        Self { dpi, light, fonts: RefCell::default(), dc: unsafe { CreateCompatibleDC(None) }, turn: 0.0, beat: 0.0, fold: None, zoom: StdCell::new(1.0) }
+        Self { dpi, light, fonts: RefCell::default(), dc: unsafe { CreateCompatibleDC(None) }, turn: 0.0, beat: 0.0, fold: None, touch: StdCell::default(), zoom: StdCell::new(1.0) }
     }
 
     pub fn matches(&self, dpi: u32, light: bool) -> bool {
@@ -297,15 +300,25 @@ impl Theme {
                 let body = Area { x: whole.x + 1.0, w: whole.w - 2.0, ..whole };
                 canvas.fill(body, self.px(7.0), 0x662F6BFF);
             }
+            let feel = |action: u32| match self.touch.get() {
+                Some(touched) if touched.action == action => touched.feel,
+                _ if hover == Some(action) => Feel::LIT,
+                _ => Feel::default(),
+            };
+            let key = hover.is_some_and(|action| Element::is_key(elements, action));
             let mut lit = hits.iter().filter(|h| Some(h.action) == hover && h.action != NOTHING);
-            if let (Some(first), false) = (lit.next(), matches!(elements.first(), Some(Element::Timer(_)))) {
+            if let (Some(first), false) = (lit.next(), key || matches!(elements.first(), Some(Element::Timer(_)))) {
                 let right = lit.next_back().unwrap_or(first).right;
                 let area = Area { x: first.left as f32, w: (right - first.left) as f32, ..whole };
                 canvas.fill(area, self.px(5.0), if self.light { 0x14000000 } else { 0x1CFFFFFF });
             }
             for (element, hit) in elements.iter().zip(&hits) {
                 let area = Area { x: hit.left as f32, w: (hit.right - hit.left) as f32, ..whole };
-                self.draw(canvas, element, area, hover == Some(hit.action));
+                if Element::is_key(elements, hit.action) {
+                    self.draw_key(canvas, element, area, feel(hit.action));
+                } else {
+                    self.draw(canvas, element, area, hover == Some(hit.action));
+                }
             }
             hits
         })
@@ -381,6 +394,21 @@ impl Theme {
                 self.draw_reading(canvas, a, left + 2.0 * radius + self.px(5.0), label, value, look);
             }
         }
+    }
+
+    /// Tombol ikon, lengkap dengan lingkaran yang muncul di belakangnya.
+    fn draw_key(&self, canvas: &mut Canvas, element: &Element, a: Area, feel: Feel) {
+        let (glyph, size, rest) = match element {
+            Element::Button { glyph, on, .. } => (glyph, 12.0, if *on { 0xDC } else { 0x50 }),
+            Element::Icon { glyph, .. } => (glyph, 17.0, 0xE8),
+            _ => return,
+        };
+        let radius = a.w.min(a.h) / 2.0 * feel.scale();
+        let disc = Area::circle(a.x + a.w / 2.0, a.y + a.h / 2.0, radius.min(a.w / 2.0));
+        if feel.back() > 0 {
+            canvas.fill(disc, radius, self.ink(feel.back()));
+        }
+        canvas.text(self.font(Face::Icon, feel.icon(size)), &glyph.to_string(), a, self.ink(feel.alpha(rest)), DT_CENTER);
     }
 
     fn draw_song(&self, canvas: &mut Canvas, a: Area, cover: &Option<Option<Arc<Cover>>>, progress: Option<f32>, card: bool) {
@@ -708,6 +736,27 @@ mod tests {
             let hits = theme.paint(&mut canvas, &song(), (width, 48), 1.0, Some(1)).unwrap();
             assert_eq!(hits.iter().map(|h| (h.left, h.right)).collect::<Vec<_>>(), [(0, width - 26), (width - 26, width)]);
         }
+    }
+
+    #[test]
+    fn only_lone_icons_are_keys() {
+        let icon = |action| Element::Icon { glyph: 'x', action };
+        assert!(Element::is_key(&song(), 1) && !Element::is_key(&song(), 0));
+        assert!(Element::is_key(&[icon(3)], 3) && !Element::is_key(&[icon(3), icon(3)], 3));
+        assert!(!Element::is_key(&[icon(NOTHING)], NOTHING));
+    }
+
+    #[test]
+    fn a_pressed_button_looks_different_from_a_pointed_one() {
+        let (theme, mut canvas) = (Theme::new(96, false), Canvas::new(8, 8).unwrap());
+        let mut draw = |feel: Option<Feel>| {
+            theme.touch.set(feel.map(|feel| Touched { action: 1, feel }));
+            theme.paint(&mut canvas, &song(), (188, 48), 1.0, None).unwrap();
+            canvas.pixels().iter().map(|p| u64::from(p >> 24)).sum::<u64>()
+        };
+        let (rest, lit, down) = (draw(None), draw(Some(Feel::LIT)), draw(Some(Feel { glow: 1.0, press: 1.0 })));
+        assert!(rest < lit && lit != down, "{rest} {lit} {down}");
+        assert!(draw(Some(Feel { glow: 0.5, press: 0.0 })) < lit);
     }
 
     #[test]

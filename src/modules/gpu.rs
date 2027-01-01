@@ -2,7 +2,7 @@
 //!
 //! Performance counter "GPU Engine" memberi angka yang sama, tapi harus menelusuri ribuan
 //! entri per proses. Di sini cukup satu panggilan per engine, dan karena tiap panggilan
-//! pun memakan sekitar setengah milidetik, engine yang menganggur hanya dicek bergiliran.
+//! pun memakan sampai satu milidetik, engine yang menganggur hanya dicek bergiliran.
 //! Suhunya berlaku untuk semua merek, tanpa memuat driver NVIDIA ke dalam proses ini.
 
 use std::ffi::c_void;
@@ -22,8 +22,12 @@ const INFO_ADAPTER_PERF_DATA: i32 = 62;
 
 /// Engine dianggap menganggur setelah sekian pembacaan berturut-turut tanpa kerja.
 const IDLE_AFTER: u32 = 10;
-/// Engine menganggur dicek sekali tiap sekian pembacaan.
+/// Engine yang menganggur dicek sekali tiap sekian pembacaan. Engine pertama adalah engine 3D,
+/// yang paling sering tiba-tiba sibuk.
+const IDLE_MAIN: usize = 3;
 const IDLE_TURNS: usize = 5;
+/// Sebagian besar engine tidak pernah bekerja sama sekali sejak laptop menyala.
+const NEVER_USED: usize = 30;
 
 /// `D3DKMT_QUERYSTATISTICS` dari d3dkmthk.h.
 #[repr(C)]
@@ -92,8 +96,13 @@ struct Engine {
 
 impl Engine {
     fn due(&self, index: usize, turn: usize) -> bool {
-        // Engine pertama selalu dibaca: itu engine 3D, yang paling sering tiba-tiba sibuk.
-        index == 0 || self.idle < IDLE_AFTER || index % IDLE_TURNS == turn % IDLE_TURNS
+        let pace = match index {
+            _ if self.idle < IDLE_AFTER => 1,
+            0 => IDLE_MAIN,
+            _ if self.busy > 0 => IDLE_TURNS,
+            _ => NEVER_USED,
+        };
+        index % pace == turn % pace
     }
 
     /// Bagian waktu yang dipakai bekerja sejak pembacaan sebelumnya.
@@ -150,6 +159,9 @@ impl Gpus {
             let mut gpus = Self { statistics, adapter_info, adapters, turn: 0 };
             // Pembacaan pertama hanya jadi pembanding.
             gpus.read(false, false);
+            for engine in gpus.adapters.iter_mut().flat_map(|a| &mut a.engines).filter(|e| e.busy == 0) {
+                engine.idle = IDLE_AFTER;
+            }
             Some(gpus)
         }
     }
@@ -180,6 +192,25 @@ impl Gpus {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+impl Gpus {
+    /// Lama pembacaan tiap engine, untuk mencari yang mahal.
+    pub fn costs(&self) {
+        for adapter in &self.adapters {
+            println!("{}: {} engine, {} segmen", adapter.name, adapter.engines.len(), adapter.segments);
+            for node in 0..adapter.engines.len() {
+                let start = Instant::now();
+                let result = query(self.statistics, adapter.luid, STATISTICS_NODE, node as u32);
+                let took = start.elapsed().as_secs_f64() * 1000.0;
+                println!("  engine {node}: {took:.3} ms, kerja {:?}", result.map(|r| r[0] / 10_000));
+            }
+            let start = Instant::now();
+            temperature(self.adapter_info, adapter.handle);
+            println!("  suhu: {:.3} ms", start.elapsed().as_secs_f64() * 1000.0);
+        }
     }
 }
 
@@ -222,11 +253,16 @@ mod tests {
             assert!(engine.due(3, 0));
             assert_eq!(engine.update(0, start + Duration::from_secs(second.into())), 0.0);
         }
-        assert!(!engine.due(3, 4));
-        assert!(engine.due(3, 8));
+        // Belum pernah bekerja, jadi gilirannya paling jarang.
+        assert!(!engine.due(3, 8));
+        assert!(engine.due(3, 33));
         // Setengah detik kerja dalam satu detik, dengan satuan 100 ns.
         let now = engine.read_at + Duration::from_secs(1);
         assert_eq!(engine.update(5_000_000, now), 0.5);
         assert!(engine.due(3, 4));
+        engine.idle = IDLE_AFTER;
+        assert!(!engine.due(3, 4) && engine.due(3, 8));
+        // Engine 3D lebih sering ditengok, walaupun sedang menganggur.
+        assert!(!engine.due(0, 4) && engine.due(0, 6));
     }
 }

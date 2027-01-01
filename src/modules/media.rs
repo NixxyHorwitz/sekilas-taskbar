@@ -132,8 +132,8 @@ impl Clock {
 
     pub fn progress(&self, playing: bool, now: Instant) -> f32 {
         let share = self.position(playing, now).as_secs_f32() / self.length.as_secs_f32();
-        // Dibulatkan supaya widget tidak digambar ulang untuk gerakan di bawah satu piksel.
-        (share.clamp(0.0, 1.0) * 200.0).round() / 200.0
+        // Dibulatkan supaya widget tidak digambar ulang untuk gerakan yang tidak terlihat.
+        (share.clamp(0.0, 1.0) * 120.0).round() / 120.0
     }
 }
 

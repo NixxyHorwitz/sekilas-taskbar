@@ -19,7 +19,9 @@ pub mod weather;
 use crate::canvas::{Area, Canvas};
 use crate::config::Config;
 use crate::modules::Module;
+use crate::platform;
 use crate::render::{BRAND, Face, Theme};
+use crate::touch::{Feel, Touch, Touched};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -100,9 +102,17 @@ pub struct Painter<'a> {
     pub hover: Option<u32>,
     hits: Vec<(Area, u32)>,
     clip: Option<Area>,
+    /// Tombol yang sedang bergerak.
+    touched: Option<Touched>,
+    /// Semua tombol yang punya gerakan.
+    keys: Vec<u32>,
 }
 
-impl Painter<'_> {
+impl<'a> Painter<'a> {
+    fn new(canvas: &'a mut Canvas, theme: &'a Theme, hover: Option<u32>) -> Self {
+        Self { canvas, theme, hover, hits: Vec::new(), clip: None, touched: None, keys: Vec::new() }
+    }
+
     pub fn px(&self, value: f32) -> f32 {
         self.theme.px(value)
     }
@@ -140,6 +150,26 @@ impl Painter<'_> {
         self.hover == Some(action)
     }
 
+    /// Seperti `hit`, untuk tombol yang menyala dan tertekan dengan gerakan.
+    pub fn key(&mut self, a: Area, action: u32) -> Feel {
+        let hover = self.hit(a, action);
+        self.keys.push(action);
+        match self.touched {
+            Some(touched) if touched.action == action => touched.feel,
+            _ if hover => Feel::LIT,
+            _ => Feel::default(),
+        }
+    }
+
+    /// Lingkaran atau kotak di belakang ikon, mengikuti gerakan tombolnya.
+    pub fn key_back(&mut self, a: Area, radius: f32, feel: Feel) {
+        if feel.back() > 0 {
+            let (w, h) = (a.w * feel.scale(), a.h * feel.scale());
+            let back = Area::new(a.x + (a.w - w) / 2.0, a.y + (a.h - h) / 2.0, w, h);
+            self.canvas.fill(back, radius, self.theme.ink(feel.back()));
+        }
+    }
+
     /// Tombol teks dengan latar yang muncul saat disentuh mouse.
     pub fn button(&mut self, text: &str, a: Area, color: u32, action: u32) {
         if self.hit(a, action) {
@@ -149,11 +179,9 @@ impl Painter<'_> {
     }
 
     pub fn icon_button(&mut self, glyph: char, a: Area, action: u32) {
-        let hover = self.hit(a, action);
-        if hover {
-            self.canvas.fill(a, self.px(5.0), self.theme.ink(0x18));
-        }
-        self.icon(glyph, 11.0, a, self.theme.ink(if hover { 0xFF } else { 0x90 }));
+        let feel = self.key(a, action);
+        self.key_back(a, self.px(5.0), feel);
+        self.icon(glyph, feel.icon(11.0), a, self.theme.ink(feel.alpha(0x90)));
     }
 
     pub fn clip(&mut self, a: Option<Area>) {
@@ -176,6 +204,8 @@ pub struct Popup {
     canvas: Canvas,
     hits: Vec<(Area, u32)>,
     hover: Option<u32>,
+    touch: Touch,
+    keys: Vec<u32>,
     /// Tinggi mouse saat mulai menarik penggeser.
     held: Option<i32>,
     /// Paruh pertama karakter di luar BMP, misalnya emoji.
@@ -215,6 +245,8 @@ impl Popup {
             canvas,
             hits: Vec::new(),
             hover: None,
+            touch: Touch::default(),
+            keys: Vec::new(),
             held: None,
             surrogate: None,
             opened: Instant::now(),
@@ -239,10 +271,12 @@ impl Popup {
         self.canvas.fill(frame, radius, edge);
         self.canvas.fill(inner, radius - 1.0, back);
 
-        let mut painter =
-            Painter { canvas: &mut self.canvas, theme, hover: self.hover, hits: Vec::new(), clip: None };
+        let now = Instant::now();
+        self.touch.settle(now);
+        let mut painter = Painter::new(&mut self.canvas, theme, self.hover);
+        painter.touched = self.touch.now(now);
         self.panel.paint(&mut painter, frame);
-        self.hits = painter.hits;
+        (self.hits, self.keys) = (painter.hits, painter.keys);
 
         let gap = theme.px(LIFT) as i32;
         let centre = (widget.left + widget.right) / 2;
@@ -277,7 +311,7 @@ impl Popup {
     }
 
     pub fn moving(&self) -> bool {
-        self.panel.moving()
+        self.panel.moving() || self.touch.moving(Instant::now())
     }
 
     pub fn refresh(&mut self, modules: &[Box<dyn Module>], cfg: &Config) -> bool {
@@ -302,12 +336,20 @@ impl Popup {
     /// `true` berarti tampilannya berubah.
     pub fn mouse_move(&mut self, x: i32, y: i32) -> bool {
         let hover = self.at(x, y);
-        std::mem::replace(&mut self.hover, hover) != hover
+        let changed = std::mem::replace(&mut self.hover, hover) != hover;
+        if changed {
+            let key = hover.filter(|action| self.keys.contains(action));
+            self.touch.point(key, platform::animations(), Instant::now());
+        }
+        changed
     }
 
     pub fn click(&mut self, x: i32, y: i32) -> Response {
         let Some(action) = self.at(x, y) else { return Response::Stay };
         self.held = self.panel.drags(action).then_some(y);
+        if self.keys.contains(&action) {
+            self.touch.press(Instant::now());
+        }
         self.panel.click(action)
     }
 
@@ -323,8 +365,10 @@ impl Popup {
         &self.hits
     }
 
-    pub fn let_go(&mut self) {
+    /// Tombol mouse dilepas. `true` berarti tampilannya berubah.
+    pub fn let_go(&mut self) -> bool {
         self.held = None;
+        self.touch.release(Instant::now())
     }
 
     pub fn beats(&self) -> bool {
@@ -364,7 +408,7 @@ mod tests {
         let theme = Theme::new(96, false);
         let size = panel.size(&theme);
         let mut canvas = Canvas::new(size.0 as i32, size.1 as i32).unwrap();
-        let mut p = Painter { canvas: &mut canvas, theme: &theme, hover, hits: Vec::new(), clip: None };
+        let mut p = Painter::new(&mut canvas, &theme, hover);
         panel.paint(&mut p, Area::new(0.0, 0.0, size.0, size.1));
         (p.hits, size)
     }
@@ -373,7 +417,7 @@ mod tests {
     fn clipped_rows_cannot_be_clicked_outside_the_list() {
         let theme = Theme::new(96, false);
         let mut canvas = Canvas::new(100, 100).unwrap();
-        let mut p = Painter { canvas: &mut canvas, theme: &theme, hover: None, hits: Vec::new(), clip: None };
+        let mut p = Painter::new(&mut canvas, &theme, None);
         p.clip(Some(Area::new(0.0, 20.0, 100.0, 40.0)));
         p.hit(Area::new(0.0, 0.0, 100.0, 15.0), 1);
         p.hit(Area::new(0.0, 10.0, 100.0, 20.0), 2);
@@ -392,7 +436,7 @@ mod tests {
         let mut canvas = Canvas::new(w, h).unwrap();
         let frame = Area::new(0.0, 0.0, size.0, size.1);
         canvas.fill(frame, 0.0, back);
-        let mut p = Painter { canvas: &mut canvas, theme: &theme, hover: Some(2), hits: Vec::new(), clip: None };
+        let mut p = Painter::new(&mut canvas, &theme, Some(2));
         panel.paint(&mut p, frame);
         let mut bmp = b"BM".to_vec();
         for value in [54 + w * h * 4, 0, 54, 40, w, -h, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {

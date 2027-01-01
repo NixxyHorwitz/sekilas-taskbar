@@ -185,6 +185,12 @@ impl Element {
         }
     }
 
+    /// `action` milik satu tombol ikon saja, bukan bagian dari kelompok yang lebih lebar.
+    pub fn is_key(elements: &[Element], action: u32) -> bool {
+        let mut same = elements.iter().filter(|e| e.action() == action && action != NOTHING);
+        matches!(same.next(), Some(Self::Button { .. } | Self::Icon { .. })) && same.next().is_none()
+    }
+
     /// Perlu digambar terus walaupun datanya tidak berubah.
     pub fn moves(&self) -> bool {
         self.spin().is_some() || matches!(self, Self::Mark { mark: Mark::Equalizer { playing: true }, .. })

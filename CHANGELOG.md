@@ -2,6 +2,12 @@
 
 Versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## 2.3.1
+
+- Tombol lagu dan tombol ikon lain sekarang terasa: menyala halus saat ditunjuk mouse, mengecil saat ditekan, lalu memantul. Berlaku di taskbar, pop-up, dan laci, dan mengikuti setelan animasi Windows
+- Lebih ringan: bagian GPU yang menganggur jarang ditanya, dan modul internet tidak lagi membaca semua kartu jaringan tiap kali
+- Pembacaan melambat sendiri selama ada aplikasi layar penuh atau laptop terkunci
+
 ## 2.3.0
 
 - Modul baru: gabungan statistik sistem, volume, mikrofon, kalender, stopwatch, jadwal salat, dan tombol cepat
