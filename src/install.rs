@@ -2,6 +2,7 @@
 //! di Settings. Semuanya di folder dan registry milik pengguna, jadi tidak perlu hak admin.
 
 use crate::config::Config;
+use crate::modules::clipboard::FOLDER;
 use crate::widget::MAIN_CLASS;
 use crate::{platform, settings};
 use std::os::windows::process::CommandExt;
@@ -66,6 +67,7 @@ pub fn install() -> Result<()> {
             }
         }
     }
+    copy_clips(&source.with_file_name(FOLDER), &target.with_file_name(FOLDER));
     let config = target.with_file_name("config.toml");
     if let Some(cfg) = std::fs::read_to_string(&config).ok().and_then(|text| Config::upgraded(&text)) {
         cfg.save_to(&config);
@@ -93,7 +95,7 @@ pub fn install() -> Result<()> {
 }
 
 pub fn uninstall(quiet: bool) -> Result<()> {
-    let question = w!("Hapus juga setelan, daftar tugas, dan catatan Sekilas?\n\nPilih Tidak untuk menyimpannya kalau nanti Sekilas dipasang lagi.");
+    let question = w!("Hapus juga setelan, daftar tugas, catatan, dan riwayat clipboard Sekilas?\n\nPilih Tidak untuk menyimpannya kalau nanti Sekilas dipasang lagi.");
     let style = MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND;
     let answer = if quiet { IDNO } else { unsafe { MessageBoxW(None, question, w!("Copot Sekilas"), style) } };
     if answer == IDCANCEL {
@@ -111,19 +113,32 @@ pub fn uninstall(quiet: bool) -> Result<()> {
     Ok(())
 }
 
+/// Riwayat clipboard dari salinan portabel, kalau yang terpasang belum punya.
+fn copy_clips(from: &Path, to: &Path) {
+    let Ok(files) = std::fs::read_dir(from) else { return };
+    if to.exists() || std::fs::create_dir_all(to).is_err() {
+        return;
+    }
+    for file in files.flatten() {
+        let _ = std::fs::copy(file.path(), to.join(file.file_name()));
+    }
+}
+
 /// Exe yang sedang berjalan tidak bisa menghapus dirinya, jadi `cmd` yang melakukannya sesaat
 /// kemudian. Hanya file milik Sekilas yang dihapus, dan foldernya hanya kalau sudah kosong.
 fn delete_own_files(exe: &Path, data: bool) -> Result<()> {
     let folder = exe.parent().unwrap();
     let mut names = vec!["sekilas.exe", "config.tmp", "todo.tmp", "riwayat.tmp"];
+    let mut clips = String::new();
     if data {
         names.extend(DATA_FILES);
         names.push("config.toml.bak");
+        clips = format!(" & rmdir /s /q \"{}\"", folder.join(FOLDER).display());
     }
     let files: String = names.iter().map(|name| format!(" \"{}\"", folder.join(name).display())).collect();
     Command::new("cmd.exe")
         .raw_arg(format!(
-            "/d /c \"ping -n 3 127.0.0.1 >nul & del /q{files} & rmdir \"{}\"\"",
+            "/d /c \"ping -n 3 127.0.0.1 >nul & del /q{files}{clips} & rmdir \"{}\"\"",
             folder.display()
         ))
         .current_dir(std::env::temp_dir())

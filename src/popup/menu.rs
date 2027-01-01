@@ -11,6 +11,9 @@ use crate::{install, platform, update};
 use windows::Win32::Graphics::Gdi::{DT_CENTER, DT_LEFT, DT_RIGHT};
 
 const WIDTH: f32 = 304.0;
+/// Menu utama lebih lebar, karena memuat semua modul.
+const MAIN_WIDTH: f32 = 440.0;
+const COLUMNS: usize = 3;
 const PAD: f32 = 12.0;
 const HEADER: f32 = 48.0;
 const ROW: f32 = 34.0;
@@ -318,9 +321,9 @@ impl MenuPanel {
             }
             Item::Grid(label, chips) => {
                 p.text(font, label, Area { h: p.px(LABEL), ..a }, ink, DT_LEFT);
-                let width = (a.w - p.px(GAP)) / 2.0;
+                let width = (a.w - p.px(GAP * (COLUMNS - 1) as f32)) / COLUMNS as f32;
                 for (chip, k) in chips.iter().zip(0..) {
-                    let (row, column) = ((k / 2) as f32, (k % 2) as f32);
+                    let (row, column) = ((k / COLUMNS) as f32, (k % COLUMNS) as f32);
                     let cell = Area::new(
                         a.x + (width + p.px(GAP)) * column,
                         a.y + p.px(LABEL + (CHIP + GAP) * row),
@@ -331,11 +334,8 @@ impl MenuPanel {
                     p.canvas.fill(cell, p.px(6.0), theme.ink(if hover { 0x20 } else if chip.on { 0x14 } else { 0x06 }));
                     let (mark, text) = if chip.on { (p.accent(), theme.ink(0xF0)) } else { (theme.ink(0x60), theme.ink(0x80)) };
                     p.icon(chip.glyph.unwrap_or(' '), 13.0, Area { x: cell.x + p.px(6.0), w: p.px(18.0), ..cell }, mark);
-                    let name = Area { x: cell.x + p.px(29.0), w: cell.w - p.px(48.0), ..cell };
+                    let name = Area { x: cell.x + p.px(29.0), w: cell.w - p.px(32.0), ..cell };
                     p.text((Face::Text, 12.0), &chip.label, name, text, DT_LEFT);
-                    if chip.on {
-                        p.icon('\u{E73E}', 10.0, Area { x: cell.x + cell.w - p.px(20.0), w: p.px(16.0), ..cell }, mark);
-                    }
                 }
             }
             Item::Buttons(chips) => {
@@ -414,7 +414,7 @@ fn height(theme: &Theme, item: &Item) -> f32 {
             (true, _) => ROW,
             (false, places) => label_height(label) + (CHIP + GAP) * (places.last().map_or(0, |p| p.0) + 1) as f32 + 2.0,
         },
-        Item::Grid(_, chips) => LABEL + (CHIP + GAP) * chips.len().div_ceil(2) as f32,
+        Item::Grid(_, chips) => LABEL + (CHIP + GAP) * chips.len().div_ceil(COLUMNS) as f32,
         Item::Buttons(_) => BUTTON,
         Item::Line => LINE,
         _ => ROW,
@@ -424,7 +424,7 @@ fn height(theme: &Theme, item: &Item) -> f32 {
 impl Panel for MenuPanel {
     fn size(&self, theme: &Theme) -> (f32, f32) {
         let items: f32 = self.items.iter().map(|item| height(theme, item)).sum();
-        (theme.px(WIDTH).round(), (theme.px(HEADER + PAD - GAP) + items).round())
+        (theme.px(if self.module.is_none() { MAIN_WIDTH } else { WIDTH }).round(), (theme.px(HEADER + PAD - GAP) + items).round())
     }
 
     fn paint(&mut self, p: &mut Painter, frame: Area) {
@@ -530,7 +530,8 @@ mod tests {
         render(&mut menu, None);
         assert_eq!(menu.acts[0], Act::Back);
         // Semua kota, ditambah pencarian dan tombol kembali.
-        assert_eq!(menu.acts.len(), modules[index].menu(&cfg).len() + 1);
+        let cities = modules[index].menu(&cfg).iter().filter(|e| e.group == "Kota").count();
+        assert_eq!(menu.acts.len(), cities + 1);
         menu.click(0);
         menu.refresh(&modules, &cfg);
         assert!(matches!(menu.items.last(), Some(Item::Buttons(_))));

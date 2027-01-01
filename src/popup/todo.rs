@@ -3,10 +3,13 @@
 use super::input::Input;
 use super::{Key, Painter, Panel, Response, ease};
 use crate::canvas::Area;
+use crate::config::Config;
+use crate::modules::Module;
 use crate::platform;
-use crate::render::{Face, Theme};
-use crate::store::{Notebook, Task};
-use std::time::{Duration, Instant};
+use crate::render::{BRAND, Face, Theme};
+use crate::store::{Notebook, Task, due_label, now};
+use crate::when::{self, Found, Repeat};
+use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Graphics::Gdi::{DT_CENTER, DT_LEFT, DT_RIGHT};
 
 const TASKS: u32 = 1;
@@ -15,6 +18,8 @@ const SUBMIT: u32 = 3;
 const CLEAR: u32 = 4;
 const UNDO: u32 = 5;
 const FIELD: u32 = 6;
+/// Membuang waktu yang terbaca dari tulisan.
+const NO_DUE: u32 = 7;
 /// Id di atas ini berarti `ROWS + baris * PER_ROW + tombol`.
 const ROWS: u32 = 1000;
 const PER_ROW: u32 = 4;
@@ -27,6 +32,10 @@ const COPY: u32 = 3;
 const WIDTH: f32 = 280.0;
 const PAD: f32 = 10.0;
 const LIST_TOP: f32 = 77.0;
+/// Baris waktu di bawah kotak ketik.
+const WHEN: f32 = 27.0;
+/// Baris waktu di bawah nama tugas.
+const DUE: f32 = 15.0;
 const FOOTER: f32 = 30.0;
 /// Jarak bawah saat tidak ada baris kaki.
 const BOTTOM: f32 = 8.0;
@@ -57,6 +66,12 @@ pub struct TodoPanel {
     input: Input,
     /// Baris yang sedang diedit di kotak ketik.
     editing: Option<usize>,
+    /// Waktu milik tugas yang sedang diedit.
+    due: Option<(i64, Repeat)>,
+    /// Waktu yang terbaca dari tulisan ditolak, jadi tulisannya dipakai apa adanya.
+    plain: bool,
+    /// Kapan file terakhir ditulis atau dibaca panel ini.
+    stamp: Option<SystemTime>,
     removed: Option<Removed>,
     scroll: f32,
     /// Sejauh apa daftar bisa digulir, dihitung saat menggambar.
@@ -83,6 +98,9 @@ impl TodoPanel {
             notes: false,
             input: Input::default(),
             editing: None,
+            due: None,
+            plain: false,
+            stamp: Notebook::modified(),
             removed: None,
             scroll: 0.0,
             overflow: 0.0,
@@ -124,6 +142,36 @@ impl TodoPanel {
         self.motion.as_ref().map_or(1.0, |m| ease(m.start, MOTION))
     }
 
+    #[cfg(test)]
+    pub fn example() -> Self {
+        let (mut book, now) = (Notebook::default(), now());
+        for text in ["tiap hari jam 7 malam minum vitamin", "besok jam 9 kirim laporan", "Beli susu", "5 februari perpanjang STNK motor dan sekalian cek asuransinya"] {
+            book.add_written(text, now);
+        }
+        book.tasks[2].set_due(Some((now - 200, Repeat::Never)));
+        let mut panel = Self::with(book);
+        "senin jam 10 rapat tim".chars().for_each(|c| panel.typed(c));
+        panel
+    }
+
+    /// Waktu yang terbaca dari yang sedang diketik.
+    fn found(&self) -> Option<Found> {
+        if self.notes || self.plain { None } else { when::read(&self.input.text, now()) }
+    }
+
+    /// Waktu yang akan dipakai kalau sekarang disimpan.
+    fn chosen(&self) -> Option<(i64, Repeat)> {
+        self.found().map(|f| (f.due, f.repeat)).or(self.due)
+    }
+
+    fn list_top(&self) -> f32 {
+        if self.chosen().is_some() { LIST_TOP + WHEN } else { LIST_TOP }
+    }
+
+    fn stop_editing(&mut self) {
+        (self.editing, self.due, self.plain) = (None, None, false);
+    }
+
     fn has_footer(&self) -> bool {
         self.removed.is_some() || !self.notes && self.book.open_tasks() < self.book.tasks.len()
     }
@@ -145,7 +193,9 @@ impl TodoPanel {
     fn heights(&self, theme: &Theme) -> Vec<f32> {
         let width = self.text_width(theme);
         let height = |text| theme.paragraph_height(Face::Text, TEXT_SIZE, text, width) + theme.px(2.0 * ROW_PAD + 2.0);
-        self.rows().into_iter().map(|text| height(text).ceil()).collect()
+        let timed = |row: usize| !self.notes && self.book.tasks[row].due().is_some();
+        let due = |row| if timed(row) { theme.px(DUE) } else { 0.0 };
+        self.rows().into_iter().enumerate().map(|(row, text)| (height(text) + due(row)).ceil()).collect()
     }
 
     fn list_height(&self, theme: &Theme) -> f32 {
@@ -155,17 +205,19 @@ impl TodoPanel {
         from + (target - from) * self.progress()
     }
 
-    fn save(&self) {
+    fn save(&mut self) {
         // Pengujian tidak boleh menyentuh file sungguhan.
         if !cfg!(test) {
             self.book.save();
+            self.stamp = Notebook::modified();
         }
     }
 
     fn switch(&mut self, notes: bool) {
         if self.notes != notes {
             self.notes = notes;
-            (self.editing, self.removed, self.scroll) = (None, None, 0.0);
+            (self.removed, self.scroll) = (None, 0.0);
+            self.stop_editing();
             self.input.take();
             self.renumber();
             self.motion = None;
@@ -173,8 +225,11 @@ impl TodoPanel {
     }
 
     fn submit(&mut self) {
-        let text = self.input.take().trim().to_string();
-        let editing = self.editing.take();
+        let (due, found) = (self.chosen(), self.found());
+        let written = self.input.take();
+        let text = found.map_or(written.trim().to_string(), |f| f.rest);
+        let editing = self.editing;
+        self.stop_editing();
         if text.is_empty() {
             return;
         }
@@ -183,7 +238,10 @@ impl TodoPanel {
         let id = self.new_id();
         match (editing, self.notes) {
             (Some(row), true) if row < self.book.notes.len() => self.book.notes[row] = text,
-            (Some(row), false) if row < self.book.tasks.len() => self.book.tasks[row].text = text,
+            (Some(row), false) if row < self.book.tasks.len() => {
+                self.book.tasks[row].text = text;
+                self.book.tasks[row].set_due(due);
+            }
             (_, true) => {
                 self.book.notes.insert(0, text);
                 self.ids.insert(0, id);
@@ -191,7 +249,9 @@ impl TodoPanel {
             }
             (_, false) => {
                 self.ids.insert(self.book.open_tasks(), id);
-                self.book.add_task(&text);
+                let mut task = Task { text, ..Task::default() };
+                task.set_due(due);
+                self.book.add(task);
                 // Tugas baru ada di akhir kelompok yang belum selesai.
                 self.scroll = if self.book.open_tasks() == self.book.tasks.len() { f32::MAX } else { self.scroll };
             }
@@ -206,11 +266,11 @@ impl TodoPanel {
         self.animate();
         match (button, self.notes) {
             (OPEN, false) => {
-                let moved_to = self.book.toggle_task(row).unwrap_or(row);
+                let moved_to = self.book.toggle_task(row, now()).unwrap_or(row);
                 let id = self.ids.remove(row);
                 self.ids.insert(moved_to, id);
                 self.ticked = Some(id);
-                self.editing = None;
+                self.stop_editing();
             }
             (COPY, _) => platform::set_clipboard(self.rows()[row]),
             (REMOVE, notes) => {
@@ -220,14 +280,20 @@ impl TodoPanel {
                 } else {
                     Removed::Task(row, self.book.tasks.remove(row))
                 });
-                if self.editing.take().is_some() {
+                if self.editing.is_some() {
                     self.input.take();
+                    self.stop_editing();
                 }
             }
             _ => {
                 let text = self.rows()[row].to_string();
                 self.input.set(&text);
+                self.stop_editing();
                 self.editing = Some(row);
+                if !self.notes {
+                    let task = &self.book.tasks[row];
+                    self.due = task.due().map(|due| (due, task.repeat));
+                }
                 return;
             }
         }
@@ -294,28 +360,27 @@ impl TodoPanel {
             }
         }
         let glyph = if self.editing.is_some() { '\u{E73E}' } else { '\u{E710}' };
-        p.icon(glyph, 11.0, submit, if ready { 0xFFFFFFFF } else { theme.ink(0x50) });
+        p.icon(glyph, 11.0, submit, if ready { p.canvas.on(BRAND) } else { theme.ink(0x50) });
 
         let text = Area::new(field.x + p.px(10.0), field.y, submit.x - field.x - p.px(16.0), field.h);
-        let measure = |s: &str| theme.measure(Face::Text, TEXT_SIZE, s);
-        let (visible, caret) = self.input.visible(text.w, measure);
-        if self.input.text.is_empty() {
-            let hint = if self.notes { "Catatan baru…" } else { "Tugas baru…" };
-            p.text((Face::Text, TEXT_SIZE), hint, text, theme.ink(0x68), DT_LEFT);
-        } else {
-            if self.input.all {
-                let width = measure(visible).min(text.w);
-                let mark = Area::new(text.x, field.y + p.px(7.0), width, p.px(17.0));
-                let accent = p.accent();
-                p.canvas.fill(mark, p.px(2.0), accent & 0x60FF_FFFF);
-            }
-            p.canvas.text(theme.font(Face::Text, TEXT_SIZE), visible, text, theme.ink(0xFF), DT_LEFT);
-        }
-        if self.caret_on {
-            let accent = p.accent();
-            let caret = Area::new((text.x + caret).round(), field.y + p.px(8.0), p.px(1.5).round().max(1.0), p.px(15.0));
-            p.canvas.fill(caret, 0.0, accent);
-        }
+        let hint = if self.notes { "Catatan baru…" } else { "Tugas baru, mis. besok jam 9 rapat" };
+        self.input.paint(p, text, TEXT_SIZE, hint, self.caret_on);
+    }
+
+    /// Waktu yang akan disimpan, dengan tombol untuk membuangnya.
+    fn paint_when(&self, p: &mut Painter, frame: Area) {
+        let Some((due, repeat)) = self.chosen() else { return };
+        let theme = p.theme;
+        let text = due_label(due, repeat, now());
+        let room = frame.w - p.px(2.0 * PAD);
+        let width = (theme.measure(Face::Text, 11.5, &text) + p.px(52.0)).min(room);
+        let chip = Area::new(frame.x + p.px(PAD), frame.y + p.px(LIST_TOP - 1.0), width, p.px(22.0));
+        let accent = p.accent();
+        p.canvas.fill(chip, p.px(7.0), accent & 0x28FF_FFFF);
+        p.icon('\u{EA8F}', 11.0, Area { w: p.px(26.0), ..chip }, accent);
+        p.text((Face::Text, 11.5), &text, Area { x: chip.x + p.px(25.0), w: chip.w - p.px(50.0), ..chip }, theme.ink(0xF0), DT_LEFT);
+        let side = p.px(20.0);
+        p.icon_button('\u{E711}', Area::new(chip.x + chip.w - side - p.px(2.0), chip.y + p.px(1.0), side, side), NO_DUE);
     }
 
     fn paint_row(&self, p: &mut Painter, a: Area, row: usize, shown: f32) {
@@ -327,6 +392,7 @@ impl TodoPanel {
         }
         let fade = |color: u32| ((color >> 24) as f32 * shown) as u32 * 0x100_0000 | color & 0xFF_FFFF;
         let done = !self.notes && self.book.tasks[row].done;
+        let due = if self.notes { None } else { self.book.tasks[row].due() };
         // Seberapa jauh centangnya sudah terisi, untuk baris yang baru saja diklik.
         let turning = if self.ticked == Some(self.ids[row]) { self.progress() } else { 1.0 };
         let filled = if done { turning } else { 1.0 - turning };
@@ -338,7 +404,7 @@ impl TodoPanel {
             if filled > 0.0 {
                 p.brand(Area::circle(centre.0, centre.1, radius * filled), radius);
                 if filled > 0.6 {
-                    p.icon('\u{E73E}', 8.0, Area::circle(centre.0, centre.1, radius), 0xFFFFFFFF);
+                    p.icon('\u{E73E}', 8.0, Area::circle(centre.0, centre.1, radius), p.canvas.on(BRAND));
                 }
             }
             left += p.px(20.0);
@@ -347,6 +413,19 @@ impl TodoPanel {
         let area = Area::new(left, a.y + p.px(ROW_PAD), self.text_width(theme), a.h - p.px(ROW_PAD));
         let ink = theme.ink((0xEC as f32 - 0x84 as f32 * filled) as u32);
         p.canvas.paragraph(theme.font(Face::Text, TEXT_SIZE), &text, area, fade(ink));
+        if let Some(due) = due {
+            let now = now();
+            let late = !done && due < now;
+            let ink = match (late, theme.is_light()) {
+                (true, true) => 0xFFC42B1C,
+                (true, false) => 0xFFFF8A7A,
+                _ => theme.ink(if done { 0x58 } else { 0x98 }),
+            };
+            let line = Area::new(left, a.y + a.h - p.px(DUE + 4.0), area.w, p.px(DUE));
+            p.icon('\u{EA8F}', 9.0, Area { w: p.px(10.0), ..line }, fade(ink));
+            let label = due_label(due, self.book.tasks[row].repeat, now);
+            p.text((Face::Text, 11.0), &label, Area { x: line.x + p.px(15.0), w: line.w - p.px(15.0), ..line }, fade(ink), DT_LEFT);
+        }
         if filled > 0.0 {
             // Tugas yang dilipat cukup diredupkan, karena coretan satu garis akan meleset.
             let line = theme.paragraph_height(Face::Text, TEXT_SIZE, "A", area.w);
@@ -390,16 +469,17 @@ impl TodoPanel {
 impl Panel for TodoPanel {
     fn size(&self, theme: &Theme) -> (f32, f32) {
         let bottom = if self.has_footer() { FOOTER } else { BOTTOM };
-        (theme.px(WIDTH).round(), (theme.px(LIST_TOP + bottom) + self.list_height(theme)).round())
+        (theme.px(WIDTH).round(), (theme.px(self.list_top() + bottom) + self.list_height(theme)).round())
     }
 
     fn paint(&mut self, p: &mut Painter, frame: Area) {
         let theme = p.theme;
         self.paint_tabs(p, frame);
         self.paint_input(p, frame);
+        self.paint_when(p, frame);
 
         let heights = self.heights(theme);
-        let list = Area::new(frame.x + p.px(PAD), frame.y + p.px(LIST_TOP), frame.w - p.px(2.0 * PAD), self.list_height(theme));
+        let list = Area::new(frame.x + p.px(PAD), frame.y + p.px(self.list_top()), frame.w - p.px(2.0 * PAD), self.list_height(theme));
         self.overflow = (heights.iter().sum::<f32>() - list.h).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.overflow).round();
         if heights.is_empty() {
@@ -455,10 +535,12 @@ impl Panel for TodoPanel {
                 self.animate();
                 self.ids.truncate(self.book.open_tasks());
                 self.book.clear_done();
-                self.editing = None;
+                self.stop_editing();
                 self.save();
             }
             UNDO => self.undo(),
+            NO_DUE if self.found().is_some() => self.plain = true,
+            NO_DUE => self.due = None,
             id if id >= ROWS => self.click_row(((id - ROWS) / PER_ROW) as usize, (id - ROWS) % PER_ROW),
             _ => {}
         }
@@ -477,8 +559,25 @@ impl Panel for TodoPanel {
         self.caret_on = true;
         self.input.typed(character);
         if self.input.text.is_empty() {
-            self.editing = None;
+            self.stop_editing();
         }
+    }
+
+    /// Pengingat atau jendela pengaturan bisa mengubah filenya selagi panel ini terbuka.
+    fn refresh(&mut self, _modules: &[Box<dyn Module>], _cfg: &Config) -> bool {
+        let stamp = Notebook::modified();
+        if cfg!(test) || stamp == self.stamp || self.editing.is_some() {
+            return false;
+        }
+        self.stamp = stamp;
+        let Ok(book) = Notebook::load() else { return false };
+        if self.book == book {
+            return false;
+        }
+        self.book = book;
+        (self.removed, self.motion) = (None, None);
+        self.renumber();
+        true
     }
 
     fn scroll(&mut self, pixels: f32) {
@@ -531,6 +630,34 @@ mod tests {
         assert_eq!(panel.rows(), ["wifi kos: 1234"]);
         assert_eq!(panel.book.tasks.len(), 1);
         panel.click(row(9, REMOVE));
+    }
+
+    #[test]
+    fn written_times_become_reminders() {
+        let mut panel = TodoPanel::with(Notebook::default());
+        let plain = panel.size(&Theme::new(96, false)).1;
+        "besok jam 9 rapat".chars().for_each(|c| panel.typed(c));
+        assert!(panel.size(&Theme::new(96, false)).1 > plain);
+        assert!(render(&mut panel, None).0.iter().any(|h| h.1 == NO_DUE));
+        panel.key(Key::Enter);
+        let due = (crate::store::today() + 1) * 1440 + 540;
+        assert_eq!((panel.rows()[0], panel.book.tasks[0].due()), ("rapat", Some(due)));
+        // Mengganti nama tidak menghilangkan waktunya, tapi bisa dibuang atau diganti.
+        panel.click(row(0, EDIT));
+        write(&mut panel, " tim");
+        assert_eq!((panel.rows()[0], panel.book.tasks[0].due()), ("rapat tim", Some(due)));
+        panel.click(row(0, EDIT));
+        write(&mut panel, " tiap hari jam 7 malam");
+        assert_eq!((panel.rows()[0], panel.book.tasks[0].repeat), ("rapat tim", Repeat::Daily));
+        panel.click(row(0, EDIT));
+        panel.click(NO_DUE);
+        panel.key(Key::Enter);
+        assert_eq!(panel.book.tasks[0].due(), None);
+        "besok bayar".chars().for_each(|c| panel.typed(c));
+        panel.click(NO_DUE);
+        panel.key(Key::Enter);
+        assert_eq!((panel.rows()[1], panel.book.tasks[1].due()), ("besok bayar", None));
+        render(&mut panel, None);
     }
 
     #[test]

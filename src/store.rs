@@ -4,18 +4,68 @@
 //! membacanya, jadi tiap perubahan langsung ditulis.
 
 use crate::config::{data_file, modified, write_atomic};
+use crate::when::{self, Repeat};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
-use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::Foundation::SYSTEMTIME;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Task {
     pub text: String,
     pub done: bool,
+    /// Kapan diingatkan, "TTTT-BB-HH JJ:MM" menurut jam lokal.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub due: String,
+    #[serde(skip_serializing_if = "never")]
+    pub repeat: Repeat,
+    /// Pengingat untuk waktu itu sudah muncul.
+    #[serde(skip_serializing_if = "not")]
+    pub reminded: bool,
 }
+
+fn never(repeat: &Repeat) -> bool {
+    *repeat == Repeat::Never
+}
+
+fn not(value: &bool) -> bool {
+    !value
+}
+
+impl Task {
+    /// Waktunya dalam menit sejak 1 Januari 1970, jam lokal.
+    pub fn due(&self) -> Option<i64> {
+        when::parse_stamp(&self.due)
+    }
+
+    pub fn set_due(&mut self, due: Option<(i64, Repeat)>) {
+        let (text, repeat) = due.map_or((String::new(), Repeat::Never), |(due, repeat)| (when::stamp(due), repeat));
+        if text != self.due || repeat != self.repeat {
+            (self.due, self.repeat, self.reminded) = (text, repeat, false);
+        }
+    }
+
+    /// "Besok 09:00 · tiap hari"
+    pub fn due_label(&self, now: i64) -> Option<String> {
+        self.due().map(|due| due_label(due, self.repeat, now))
+    }
+
+    /// Sudah waktunya diingatkan, dan belum pernah.
+    fn rings(&self, now: i64) -> bool {
+        !self.done && !self.reminded && self.due().is_some_and(|due| due <= now)
+    }
+}
+
+pub fn due_label(due: i64, repeat: Repeat, now: i64) -> String {
+    let text = when::label(due, now);
+    if repeat == Repeat::Never { text } else { format!("{text} · {}", repeat.name()) }
+}
+
+/// Tugas yang waktunya kurang dari ini didahulukan di taskbar.
+const SOON: i64 = 60;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -58,15 +108,52 @@ impl Notebook {
     }
 
     pub fn add_task(&mut self, text: &str) {
+        self.add(Task { text: text.trim().into(), ..Task::default() });
+    }
+
+    pub fn add(&mut self, task: Task) {
         let at = self.open_tasks();
-        self.tasks.insert(at, Task { text: text.trim().into(), done: false });
+        self.tasks.insert(at, task);
+    }
+
+    /// Menambah tugas dari tulisan biasa, misalnya "besok jam 9 kirim laporan".
+    pub fn add_written(&mut self, text: &str, now: i64) {
+        match when::read(text, now) {
+            Some(found) => {
+                let mut task = Task { text: found.rest, ..Task::default() };
+                task.set_due(Some((found.due, found.repeat)));
+                self.add(task);
+            }
+            None => self.add_task(text),
+        }
+    }
+
+    /// Tugas yang paling perlu dikerjakan: yang waktunya sudah dekat, atau yang paling atas.
+    pub fn next(&self, now: i64) -> Option<usize> {
+        let open = self.tasks.iter().enumerate().filter(|(_, t)| !t.done);
+        let urgent = open.clone().filter_map(|(i, t)| Some((t.due().filter(|due| *due <= now + SOON)?, i))).min();
+        urgent.map(|(_, i)| i).or(open.map(|(i, _)| i).next())
+    }
+
+    /// Waktu pengingat berikutnya yang belum muncul.
+    pub fn next_reminder(&self) -> Option<i64> {
+        self.tasks.iter().filter(|t| !t.done && !t.reminded).filter_map(Task::due).min()
+    }
+
+    /// Mengambil semua tugas yang waktunya tiba, dan mencatat bahwa sudah diingatkan.
+    pub fn ring(&mut self, now: i64) -> Vec<Task> {
+        let due = self.tasks.iter_mut().filter(|t| t.rings(now));
+        due.map(|task| { task.reminded = true; task.clone() }).collect()
     }
 
     /// Mencentang atau membuka lagi. Tugasnya pindah ke batas antara kedua kelompok.
-    /// Mengembalikan tempat barunya.
-    pub fn toggle_task(&mut self, index: usize) -> Option<usize> {
-        if index >= self.tasks.len() {
-            return None;
+    /// Mengembalikan tempat barunya. Tugas berulang tetap di tempatnya dan maju ke waktu berikutnya.
+    pub fn toggle_task(&mut self, index: usize, now: i64) -> Option<usize> {
+        let task = self.tasks.get_mut(index)?;
+        if let (false, true, Some(due)) = (task.done, task.repeat != Repeat::Never, task.due()) {
+            let repeat = task.repeat;
+            task.set_due(Some((when::advance(due, repeat, now), repeat)));
+            return Some(index);
         }
         let mut task = self.tasks.remove(index);
         task.done = !task.done;
@@ -113,10 +200,33 @@ impl History {
     }
 }
 
+fn minutes(t: SYSTEMTIME) -> i64 {
+    days_from_civil(t.wYear.into(), t.wMonth.into(), t.wDay.into()) * 1440 + i64::from(t.wHour) * 60 + i64::from(t.wMinute)
+}
+
+/// Sekarang menurut jam lokal, dalam menit sejak 1 Januari 1970.
+pub fn now() -> i64 {
+    minutes(unsafe { GetLocalTime() })
+}
+
+/// Sekarang menurut UTC, dalam menit sejak 1 Januari 1970.
+pub fn universal() -> i64 {
+    minutes(unsafe { GetSystemTime() })
+}
+
+/// "12 mnt lalu", dari lamanya dalam menit.
+pub fn ago(minutes: i64) -> String {
+    match minutes {
+        ..1 => "baru saja".into(),
+        1..60 => format!("{minutes} mnt lalu"),
+        60..1440 => format!("{} jam lalu", minutes / 60),
+        _ => format!("{} hari lalu", minutes / 1440),
+    }
+}
+
 /// Hari ini menurut jam lokal, dalam hari sejak 1 Januari 1970.
 pub fn today() -> i64 {
-    let now = unsafe { GetLocalTime() };
-    days_from_civil(now.wYear.into(), now.wMonth.into(), now.wDay.into())
+    now().div_euclid(1440)
 }
 
 pub fn parse_date(text: &str) -> Option<i64> {
@@ -177,17 +287,47 @@ mod tests {
         for text in ["a", " b ", "c"] {
             book.add_task(text);
         }
-        book.toggle_task(0);
+        book.toggle_task(0, 0);
         let order = |b: &Notebook| b.tasks.iter().map(|t| (t.text.clone(), t.done)).collect::<Vec<_>>();
         assert_eq!(order(&book), [("b".into(), false), ("c".into(), false), ("a".into(), true)]);
         book.add_task("d");
         assert_eq!(book.tasks[2].text, "d");
-        book.toggle_task(3);
+        book.toggle_task(3, 0);
         assert_eq!(book.open_tasks(), 4);
-        book.toggle_task(0);
+        book.toggle_task(0, 0);
         book.clear_done();
         assert_eq!(book.tasks.len(), 3);
-        book.toggle_task(99);
+        assert_eq!(book.toggle_task(99, 0), None);
+    }
+
+    #[test]
+    fn ages_are_short() {
+        assert_eq!([-1, 59, 61, 3000].map(ago), ["baru saja", "59 mnt lalu", "1 jam lalu", "2 hari lalu"]);
+    }
+
+    #[test]
+    fn reminders_ring_once_and_repeat() {
+        let at = |text| when::parse_stamp(text).unwrap();
+        let morning = at("2027-01-02 08:00");
+        let mut book = Notebook::default();
+        for text in ["beli susu", "jam 9 pagi rapat", "tiap hari jam 7 pagi minum obat"] {
+            book.add_written(text, morning);
+        }
+        assert_eq!(book.next_reminder(), Some(at("2027-01-02 09:00")));
+        assert!(book.ring(at("2027-01-02 08:59")).is_empty());
+        // Sejam sebelumnya sudah didahulukan, walaupun bukan yang teratas.
+        assert_eq!((book.next(at("2027-01-02 07:59")), book.next(at("2027-01-02 08:00"))), (Some(0), Some(1)));
+        // Laptop baru dinyalakan besoknya: keduanya terlewat dan diingatkan sekaligus.
+        let late = at("2027-01-03 10:00");
+        assert_eq!(book.ring(late).iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["rapat", "minum obat"]);
+        assert!(book.ring(late).is_empty() && book.next_reminder().is_none());
+        assert_eq!(book.toggle_task(2, late), Some(2));
+        assert_eq!((book.tasks[2].done, book.tasks[2].due.as_str()), (false, "2027-01-04 07:00"));
+        assert_eq!(book.next_reminder(), Some(at("2027-01-04 07:00")));
+        // Tugas tanpa waktu ditulis seperti di versi lama.
+        assert_eq!(serde_json::to_string(&book.tasks[0]).unwrap(), r#"{"text":"beli susu","done":false}"#);
+        let copy: Notebook = serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
+        assert_eq!(copy, book);
     }
 
     #[test]

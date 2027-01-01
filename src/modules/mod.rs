@@ -12,25 +12,31 @@
 pub mod actions;
 pub mod audio;
 pub mod calendar;
+pub mod clipboard;
 pub mod clock;
 pub mod countdown;
 pub mod details;
 pub mod drawer;
 pub mod fan;
 mod gpu;
+pub mod guard;
 pub mod media;
 pub mod net;
 pub mod pomodoro;
 pub mod prayer;
+pub mod privacy;
+pub mod quake;
 pub mod stats;
 pub mod stopwatch;
 pub mod system;
 mod todo;
 pub mod weather;
 
+use crate::clips::Recorder;
 use crate::config::{Config, DRAWER, Look, Mode, SYSTEM, TimerStyle, is_drawer};
 use crate::cover::Cover;
 use crate::popup::Panel;
+use crate::widget::FRAME_MS;
 use std::sync::Arc;
 
 /// Seberapa rinci modul ditampilkan.
@@ -64,6 +70,8 @@ pub enum Element {
     },
     /// Dua baris teks yang dipotong dengan elipsis.
     Text { title: String, subtitle: String, max_width: i32, action: u32 },
+    /// Sebaris lirik. Yang panjang mengambil kedua baris, yang pendek ditemani `below`.
+    Lyric { line: String, below: String, max_width: i32, action: u32 },
     /// Awal dari kartu lagu: sampulnya, ditambah latar dan garis progres untuk seluruh modul.
     Song {
         /// `None` di dalam berarti lagunya tidak punya sampul, jadi diganti ikon musik.
@@ -89,7 +97,7 @@ pub enum Element {
     /// Kotak laci yang memperlihatkan ikon isinya.
     Folder { glyphs: Vec<char>, action: u32 },
     /// Ikon cuaca, dengan dua baris teks kalau `top` tidak kosong.
-    Weather { sky: Sky, night: bool, top: String, bottom: String, action: u32 },
+    Weather { sky: Sky, night: bool, moves: bool, top: String, bottom: String, action: u32 },
     /// Dua baris teks, dengan ikon kalau perlu. `widest` menahan lebarnya supaya tidak goyang.
     Info { glyph: Option<char>, top: String, bottom: String, widest: &'static str, action: u32 },
     /// Kipas yang berputar `speed` kali per detik di layar.
@@ -170,6 +178,7 @@ impl Element {
         match self {
             Self::Gauge { action, .. }
             | Self::Text { action, .. }
+            | Self::Lyric { action, .. }
             | Self::Song { action, .. }
             | Self::Button { action, .. }
             | Self::Icon { action, .. }
@@ -191,9 +200,22 @@ impl Element {
         matches!(same.next(), Some(Self::Button { .. } | Self::Icon { .. })) && same.next().is_none()
     }
 
-    /// Perlu digambar terus walaupun datanya tidak berubah.
-    pub fn moves(&self) -> bool {
-        self.spin().is_some() || matches!(self, Self::Mark { mark: Mark::Equalizer { playing: true }, .. })
+    /// Teks yang lebarnya boleh menyesuaikan ruang.
+    pub fn stretches(&self) -> bool {
+        matches!(self, Self::Text { .. } | Self::Lyric { .. })
+    }
+
+    /// Jeda antar gambar dalam milidetik, untuk yang bergerak terus walaupun datanya tidak berubah.
+    pub fn pace(&self) -> Option<u32> {
+        match self {
+            Self::Fan { .. } => self.spin().map(|_| FRAME_MS),
+            // Batang lagu cukup digambar beberapa kali per detik.
+            Self::Mark { mark: Mark::Equalizer { playing: true }, .. } => Some(110),
+            Self::Weather { sky: Sky::Unknown, .. } => None,
+            Self::Weather { sky: Sky::Drizzle | Sky::Rain | Sky::Snow | Sky::Storm, moves: true, .. } => Some(90),
+            Self::Weather { moves: true, .. } => Some(160),
+            _ => None,
+        }
     }
 
     /// Angka di kartu jam lipat, yang dianimasikan saat berganti.
@@ -333,6 +355,10 @@ pub trait Module {
     fn name(&self) -> &'static str;
     /// Tampilan saat ini. Kosong berarti modul disembunyikan sementara.
     fn view(&self, cfg: &Config, detail: Detail) -> Vec<Element>;
+    /// Tampilan contoh, untuk pratinjau selama [`Module::view`] masih kosong.
+    fn example(&self, _cfg: &Config, _detail: Detail) -> Vec<Element> {
+        Vec::new()
+    }
     /// Sedang tidak ada yang penting, jadi dalam mode otomatis cukup tampil ringkas.
     fn resting(&self, _cfg: &Config) -> bool {
         false
@@ -370,6 +396,10 @@ pub trait Module {
     fn popup(&self, _cfg: &Config) -> Option<Box<dyn Panel>> {
         None
     }
+    /// Perekam clipboard yang sedang berjalan.
+    fn clips(&self) -> Option<&Recorder> {
+        None
+    }
     /// Apakah pop-up terbuka cukup dengan mengarahkan mouse ke bagian `action`.
     fn popup_on_hover(&self, _action: u32, _cfg: &Config) -> bool {
         false
@@ -380,6 +410,12 @@ pub trait Module {
 pub fn view(modules: &[Box<dyn Module>], index: usize, cfg: &Config, detail: Detail) -> Vec<Element> {
     let module = &modules[index];
     if is_drawer(module.id()) { drawer::view(modules, cfg, module.id(), detail) } else { module.view(cfg, detail) }
+}
+
+/// Seperti [`view`], tapi dengan contoh kalau sedang tidak ada yang bisa ditampilkan.
+pub fn sample(modules: &[Box<dyn Module>], index: usize, cfg: &Config, detail: Detail) -> Vec<Element> {
+    let elements = view(modules, index, cfg, detail);
+    if elements.is_empty() { modules[index].example(cfg, detail) } else { elements }
 }
 
 /// Semua tingkat tampilan yang boleh dipakai modul di taskbar, dari yang paling rinci.
@@ -428,14 +464,19 @@ pub fn glyph(id: &str) -> char {
         "battery" => '\u{E83F}',
         "clock" => '\u{E774}',
         "countdown" => '\u{E7C1}',
+        "guard" => '\u{EA18}',
+        "privacy" => '\u{E7B3}',
+        "quake" => '\u{E81D}',
+        clipboard::ID => '\u{F0E3}',
         _ => '\u{E80F}',
     }
 }
 
 /// Id semua modul, dengan urutan yang sama dengan [`all`].
-pub const IDS: [&str; 24] = [
+pub const IDS: [&str; 28] = [
     DRAWER, "drawer2", "drawer3", "weather", "media", "volume", "mic", "todo", "pomodoro", "stopwatch", SYSTEM, "cpu",
     "ram", "gpu", "gpu_temp", "fan", "net", "disk", "battery", "clock", "calendar", "countdown", "prayer", "actions",
+    "guard", "privacy", "quake", clipboard::ID,
 ];
 
 pub fn all(cfg: &Config) -> Vec<Box<dyn Module>> {
@@ -459,12 +500,16 @@ pub fn all(cfg: &Config) -> Vec<Box<dyn Module>> {
         Box::new(fan::Fan::new(sampler.clone())),
         Box::new(net::Net::new(sampler.clone())),
         Box::new(stats::Stat::new(stats::Kind::Disk, sampler.clone())),
-        Box::new(stats::Stat::new(stats::Kind::Battery, sampler)),
+        Box::new(stats::Stat::new(stats::Kind::Battery, sampler.clone())),
         Box::new(clock::Clock::default()),
         Box::new(calendar::Calendar),
         Box::new(countdown::Countdown),
         Box::new(prayer::Prayer::default()),
         Box::new(actions::Actions),
+        Box::new(guard::Guard::new(sampler)),
+        Box::new(privacy::Privacy::default()),
+        Box::new(quake::Quakes::default()),
+        Box::new(clipboard::Clipboard::default()),
     ]
 }
 
@@ -501,10 +546,7 @@ mod tests {
                 let mut cfg = cfg.clone();
                 module.set_style(key, &mut cfg);
                 assert_eq!(module.style(&cfg), *key, "{}", module.id());
-                check(module.id(), key, [Detail::Full, Detail::Compact, Detail::Mini].map(|d| match module.id() {
-                    "media" => media::show(media::example(), &cfg, d),
-                    _ => view(&modules, index, &cfg, d),
-                }));
+                check(module.id(), key, [Detail::Full, Detail::Compact, Detail::Mini].map(|d| sample(&modules, index, &cfg, d)));
             }
         }
     }

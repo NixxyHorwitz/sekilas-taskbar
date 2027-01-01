@@ -6,17 +6,21 @@
 #![windows_subsystem = "windows"]
 
 mod canvas;
+mod clips;
 mod config;
 mod cover;
 mod http;
 mod install;
 mod layout;
 mod lineup;
+mod lyrics;
 mod marks;
 mod modules;
+mod paint;
 mod platform;
 mod popup;
 mod render;
+mod scene;
 mod settings;
 mod sky;
 mod sound;
@@ -25,6 +29,8 @@ mod taskbar;
 mod timer;
 mod touch;
 mod update;
+mod web;
+mod when;
 mod widget;
 
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};

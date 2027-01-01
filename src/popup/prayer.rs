@@ -59,7 +59,7 @@ impl Panel for PrayerPanel {
                 p.canvas.fill(row, p.px(7.0), GREEN);
             }
             // Terbit bukan waktu salat, jadi ditulis lebih redup.
-            let ink = if on { 0xFFFFFFFF } else { theme.ink(if k == 1 { 0x78 } else { 0xE8 }) };
+            let ink = if on { p.canvas.on(GREEN) } else { theme.ink(if k == 1 { 0x78 } else { 0xE8 }) };
             let inside = Area { x: row.x + p.px(10.0), w: row.w - p.px(20.0), ..row };
             p.text((Face::Text, 13.0), NAMES[k], inside, ink, DT_LEFT);
             p.text((Face::Strong, 13.0), time, inside, ink, DT_RIGHT);

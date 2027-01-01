@@ -7,9 +7,11 @@
 use super::{Clicked, Detail, Element, Mark, MenuEntry, Module, NOTHING, Notice, Style};
 use crate::config::Config;
 use crate::cover::{self, Cover};
-use crate::platform;
+use crate::lyrics::{self, Lyrics, Song};
+use crate::{platform, web};
 use crate::popup::Panel;
 use crate::popup::media::MediaPanel;
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -48,6 +50,12 @@ const REST_AFTER: Duration = Duration::from_secs(60);
 const PATIENCE: Duration = Duration::from_millis(1500);
 /// Lama keterangan masalah ditampilkan.
 const TROUBLE_FOR: Duration = Duration::from_secs(12);
+/// Panjang lagu baru dilaporkan pemutar sesaat setelah judulnya berganti.
+const SETTLE: Duration = Duration::from_millis(1500);
+/// Lagu terakhir yang liriknya masih diingat.
+const KEPT_LYRICS: usize = 30;
+/// Judul boleh sesempit pilihan pengguna, tapi sebaris lirik butuh tempat minimal segini.
+const LYRIC_WIDTH: i32 = 220;
 
 pub const STYLES: &[Style] = &[
     ("kartu", "Kartu"),
@@ -55,6 +63,7 @@ pub const STYLES: &[Style] = &[
     ("ekualizer", "Ekualizer"),
     ("teks", "Judul saja"),
     ("kontrol", "Tombol saja"),
+    ("lirik", "Lirik"),
 ];
 
 /// Kenapa sebuah tombol tidak berpengaruh. Windows sendiri selalu melaporkan berhasil.
@@ -89,9 +98,49 @@ pub struct Track {
     /// Jumlah pemutar yang sedang terbuka.
     pub sources: usize,
     pub trouble: Option<Trouble>,
+    pub lyrics: Option<Arc<Lyrics>>,
 }
 
 impl Track {
+    /// Mengubah tampilan seolah perintahnya sudah dituruti, supaya tombolnya langsung menanggapi.
+    pub fn expect(&mut self, command: u32) {
+        let now = Instant::now();
+        let position = self.clock.map(|c| c.position(self.playing, now));
+        match command {
+            TOGGLE if self.toggle => {
+                self.playing = !self.playing;
+                self.place(position, now);
+            }
+            SHUFFLE => self.shuffle = self.shuffle.map(|on| !on),
+            REPEAT => self.repeat = self.repeat.map(next_repeat),
+            SEEK.. => self.place(self.clock.map(|c| c.length * (command - SEEK) / SEEK_STEPS), now),
+            _ => {}
+        }
+    }
+
+    /// Menaruh jarum lagu di `position`.
+    fn place(&mut self, position: Option<Duration>, now: Instant) {
+        if let (Some(clock), Some(position)) = (&mut self.clock, position) {
+            (clock.position, clock.read_at) = (position.min(clock.length), now);
+        }
+    }
+
+    /// Lompat ke `position`, misalnya ke baris lirik yang diklik.
+    pub fn jump(&mut self, position: Duration) {
+        self.place(Some(position), Instant::now());
+    }
+
+    pub fn position(&self) -> Option<Duration> {
+        self.clock.map(|c| c.position(self.playing, Instant::now()))
+    }
+
+    /// Browser memutar apa saja, jadi judulnya tidak dikirim ke mana pun tanpa diminta.
+    fn from_browser(&self) -> bool {
+        const BROWSERS: [&str; 8] = ["chrome", "msedge", "firefox", "308046b0af4a39cb", "brave", "opera", "vivaldi", "zen"];
+        let app = self.app.to_lowercase();
+        BROWSERS.iter().any(|b| app.contains(b))
+    }
+
     pub fn player(&self) -> String {
         app_name(&self.app)
     }
@@ -139,6 +188,12 @@ impl Clock {
 
 pub enum Message {
     Command(u32),
+    /// Lompat ke bagian lagu ini.
+    Jump(Duration),
+    /// Lirik dipakai, dan apakah video di browser juga dicarikan.
+    Lyrics(bool, bool),
+    /// Jawaban pencarian lirik. `Err` berarti internetnya sedang bermasalah.
+    Found(Song, std::result::Result<Option<Arc<Lyrics>>, ()>),
     SessionChanged,
     /// Judul atau sampul berganti.
     TrackChanged,
@@ -151,12 +206,37 @@ pub struct Media {
     track: Shared,
     /// Kosong sampai modul ini pertama kali ditampilkan.
     worker: Option<Sender<Message>>,
+    /// Pilihan lirik yang terakhir dikirim ke thread-nya.
+    lyrics: (bool, bool),
+}
+
+fn next_repeat(mode: Repeat) -> Repeat {
+    match mode {
+        Repeat::None => Repeat::List,
+        Repeat::List => Repeat::Track,
+        _ => Repeat::None,
+    }
+}
+
+/// Mengirim perintah ke pemutar, dan langsung memperlihatkan hasil yang diharapkan. Kalau
+/// pemutarnya menolak, tampilannya dikembalikan oleh [`run`].
+pub fn command(shared: &Shared, worker: &Sender<Message>, message: Message) {
+    if let Some(track) = &mut *shared.lock().unwrap() {
+        match message {
+            Message::Command(command) => track.expect(command),
+            Message::Jump(position) => track.jump(position),
+            _ => {}
+        }
+    }
+    let _ = worker.send(message);
 }
 
 /// Perintah yang sudah dikirim tapi belum terlihat hasilnya.
 struct Pending {
     command: u32,
     before: Track,
+    /// Keadaan kalau perintahnya dituruti. Ini yang tampil selama menunggu.
+    wanted: Track,
     until: Instant,
     /// Untuk jeda dan putar: perintah yang lebih tegas sudah dicoba juga.
     insisted: bool,
@@ -169,7 +249,7 @@ impl Pending {
         match self.command {
             SHUFFLE => now.shuffle != before.shuffle,
             REPEAT => now.repeat != before.repeat,
-            TOGGLE => now.playing != before.playing,
+            TOGGLE => now.playing == self.wanted.playing,
             _ => {
                 let jumped = match (&before.clock, &now.clock) {
                     (Some(old), Some(new)) => {
@@ -181,6 +261,69 @@ impl Pending {
                 };
                 jumped || now.title != before.title || now.playing != before.playing
             }
+        }
+    }
+
+    /// Memasang hasil yang diharapkan di atas bacaan terakhir.
+    fn preview(&self, track: &mut Track) {
+        let wanted = &self.wanted;
+        match self.command {
+            TOGGLE => (track.playing, track.clock) = (wanted.playing, wanted.clock),
+            SHUFFLE => track.shuffle = wanted.shuffle,
+            REPEAT => track.repeat = wanted.repeat,
+            SEEK.. => track.clock = wanted.clock,
+            _ => {}
+        }
+    }
+}
+
+/// Lirik lagu yang sedang diputar, dan yang baru saja diputar.
+#[derive(Default)]
+struct Singer {
+    on: bool,
+    browsers: bool,
+    /// Judul dan penyanyi yang sedang diikuti, dan kapan liriknya boleh dicari.
+    song: Option<(String, String)>,
+    ask_at: Option<Instant>,
+    known: VecDeque<((String, String), Option<Arc<Lyrics>>)>,
+}
+
+impl Singer {
+    /// Lirik untuk `track`, kalau sudah ada. Kalau belum, pencariannya dijadwalkan.
+    fn follow(&mut self, track: &Track, now: Instant) -> Option<Arc<Lyrics>> {
+        if !self.on || track.artist.is_empty() || track.from_browser() && !self.browsers {
+            (self.song, self.ask_at) = (None, None);
+            return None;
+        }
+        let song = (track.title.clone(), track.artist.clone());
+        let known = self.known.iter().find(|(s, _)| *s == song).map(|(_, lyrics)| lyrics.clone());
+        if known.is_some() {
+            self.ask_at = None;
+        } else if self.song.as_ref() != Some(&song) {
+            self.ask_at = Some(now + SETTLE);
+        }
+        self.song = Some(song);
+        known.flatten()
+    }
+
+    /// Yang perlu dicari sekarang.
+    fn request(&mut self, track: &Track, now: Instant) -> Option<Song> {
+        self.ask_at.take_if(|at| *at <= now)?;
+        let seconds = track.clock.map(|c| (c.length.as_secs_f64()).round() as u64);
+        Some(Song { title: track.title.clone(), artist: track.artist.clone(), album: track.album.clone(), seconds })
+    }
+
+    fn answer(&mut self, song: Song, lyrics: std::result::Result<Option<Arc<Lyrics>>, ()>, now: Instant) {
+        let key = (song.title, song.artist);
+        match lyrics {
+            Ok(lyrics) => {
+                self.known.push_back((key, lyrics));
+                if self.known.len() > KEPT_LYRICS {
+                    self.known.pop_front();
+                }
+            }
+            Err(()) if self.song.as_ref() == Some(&key) => self.ask_at = Some(now + Duration::from_secs(30)),
+            Err(()) => {}
         }
     }
 }
@@ -199,13 +342,15 @@ fn run(shared: &Mutex<Option<Track>>, sender: &Sender<Message>, inbox: &Receiver
     let (mut cover, mut cover_stale) = (None, true);
     let mut pending: Option<Pending> = None;
     let mut trouble: Option<(Trouble, Instant)> = None;
-    loop {
+    let mut singer = Singer::default();
+    'read: loop {
         // Gagal berarti tidak ada pemutar aktif, jadi modul disembunyikan.
         let session = watched.as_ref().map(|w| &w.session);
         if std::mem::take(&mut cover_stale) {
             cover = session.and_then(|s| read_cover(s).ok()).map(Arc::new);
         }
         let mut track = session.and_then(|s| read(s, cover.clone()).ok()).filter(|t| !t.title.is_empty());
+        let real = track.clone();
         if let Some(track) = &mut track {
             track.sources = apps(&manager).len();
             match &mut pending {
@@ -214,7 +359,7 @@ fn run(shared: &Mutex<Option<Track>>, sender: &Sender<Message>, inbox: &Receiver
                     // Sebagian pemutar mengabaikan tombol gabungan, tapi menuruti yang tegas.
                     if p.command == TOGGLE && !p.insisted {
                         (p.insisted, p.until) = (true, Instant::now() + PATIENCE);
-                        let _ = session.map(|s| insist(s, !p.before.playing));
+                        let _ = session.map(|s| insist(s, p.wanted.playing));
                     } else {
                         let kind = if matches!(p.command, SHUFFLE | REPEAT) { Trouble::Refused } else { Trouble::Stuck };
                         trouble = Some((kind, Instant::now() + TROUBLE_FOR));
@@ -225,6 +370,10 @@ fn run(shared: &Mutex<Option<Track>>, sender: &Sender<Message>, inbox: &Receiver
             }
             trouble = trouble.filter(|(_, until)| Instant::now() < *until);
             track.trouble = trouble.map(|t| t.0);
+            if let Some(pending) = &pending {
+                pending.preview(track);
+            }
+            track.lyrics = singer.follow(track, Instant::now());
         } else {
             pending = None;
         }
@@ -241,20 +390,33 @@ fn run(shared: &Mutex<Option<Track>>, sender: &Sender<Message>, inbox: &Receiver
             platform::wake();
         }
 
-        let first = match (&pending, trouble) {
-            (None, None) => inbox.recv().ok(),
-            (waiting, _) => {
-                let pause = Duration::from_millis(if waiting.is_some() { 150 } else { 1000 });
-                match inbox.recv_timeout(pause) {
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    message => message.ok(),
-                }
+        // Selain menunggu kabar, thread ini bangun tepat saat baris liriknya berganti.
+        let read_again = match (&pending, trouble) {
+            (None, None) => None,
+            (waiting, _) => Some(Instant::now() + Duration::from_millis(if waiting.is_some() { 150 } else { 1000 })),
+        };
+        let first = loop {
+            let (now, shown) = (Instant::now(), shared.lock().unwrap().clone());
+            if let Some(song) = shown.as_ref().and_then(|t| singer.request(t, now)) {
+                let back = sender.clone();
+                web::ask(move || {
+                    let found = lyrics::fetch(&song).map(|l| l.map(Arc::new));
+                    let _ = back.send(Message::Found(song, found));
+                });
+            }
+            let sung = shown.filter(|t| t.playing && !platform::unseen());
+            let line = sung.and_then(|t| Some(now + t.lyrics.as_ref()?.until_next(t.position()?)?));
+            let Some(until) = [read_again, singer.ask_at, line].into_iter().flatten().min() else { break inbox.recv().ok() };
+            match inbox.recv_timeout(until.saturating_duration_since(now) + Duration::from_millis(1)) {
+                Err(RecvTimeoutError::Timeout) if read_again.is_some_and(|at| Instant::now() >= at) => continue 'read,
+                Err(RecvTimeoutError::Timeout) => platform::wake(),
+                message => break message.ok(),
             }
         };
         let Some(first) = first else { return };
         // Pergantian lagu mengirim beberapa kejadian sekaligus, jadi cukup dibaca sekali.
         // Tombol tidak boleh ikut menunggu.
-        if !matches!(first, Message::Command(_)) {
+        if !matches!(first, Message::Command(_) | Message::Jump(_)) {
             std::thread::sleep(Duration::from_millis(60));
         }
         for message in std::iter::once(first).chain(inbox.try_iter()) {
@@ -266,13 +428,26 @@ fn run(shared: &Mutex<Option<Track>>, sender: &Sender<Message>, inbox: &Receiver
                     watched = Watched::pick(&manager, chosen.as_deref(), sender);
                     (cover_stale, pending, trouble) = (true, None, None);
                 }
-                Message::Command(command) => {
-                    let Some(watched) = &watched else { continue };
-                    let before = shared.lock().unwrap().clone();
-                    let answered = send(&watched.session, command).unwrap_or(false);
-                    let patience = if answered { PATIENCE } else { Duration::from_millis(400) };
-                    pending = before.map(|before| Pending { command, before, until: Instant::now() + patience, insisted: false });
+                message @ (Message::Command(_) | Message::Jump(_)) => {
+                    let (Some(watched), Some(before)) = (&watched, &real) else { continue };
+                    // Dua tekanan cepat berarti kembali ke keadaan semula, bukan dua kali jeda.
+                    let mut wanted = pending.take().map_or_else(|| before.clone(), |p| p.wanted);
+                    let (command, answered) = match message {
+                        Message::Jump(position) => {
+                            wanted.jump(position);
+                            (SEEK, jump(&watched.session, position))
+                        }
+                        Message::Command(command) => {
+                            wanted.expect(command);
+                            (command, send(&watched.session, command))
+                        }
+                        _ => continue,
+                    };
+                    let patience = if answered.unwrap_or(false) { PATIENCE } else { Duration::from_millis(400) };
+                    pending = Some(Pending { command, before: before.clone(), wanted, until: Instant::now() + patience, insisted: false });
                 }
+                Message::Lyrics(on, browsers) => (singer.on, singer.browsers) = (on, browsers),
+                Message::Found(song, lyrics) => singer.answer(song, lyrics, Instant::now()),
                 Message::SessionChanged => {
                     watched = Watched::pick(&manager, chosen.as_deref(), sender);
                     cover_stale = true;
@@ -429,6 +604,7 @@ fn read(session: &Session, cover: Option<Arc<Cover>>) -> Result<Track> {
         app: session.SourceAppUserModelId()?.to_string(),
         sources: 1,
         trouble: None,
+        lyrics: None,
         cover,
         clock: read_clock(session).ok().flatten(),
     })
@@ -436,6 +612,11 @@ fn read(session: &Session, cover: Option<Arc<Cover>>) -> Result<Track> {
 
 fn insist(session: &Session, play: bool) -> Result<bool> {
     wait(if play { session.TryPlayAsync() } else { session.TryPauseAsync() })
+}
+
+fn jump(session: &Session, position: Duration) -> Result<bool> {
+    let start = session.GetTimelineProperties()?.StartTime()?.Duration;
+    wait(session.TryChangePlaybackPositionAsync(start + (position.as_nanos() / 100) as i64))
 }
 
 fn send(session: &Session, command: u32) -> Result<bool> {
@@ -448,12 +629,7 @@ fn send(session: &Session, command: u32) -> Result<bool> {
         }
         REPEAT => {
             let mode = session.GetPlaybackInfo()?.AutoRepeatMode().and_then(|v| v.Value()).unwrap_or(Repeat::None);
-            let next = match mode {
-                Repeat::None => Repeat::List,
-                Repeat::List => Repeat::Track,
-                _ => Repeat::None,
-            };
-            wait(session.TryChangeAutoRepeatModeAsync(next))
+            wait(session.TryChangeAutoRepeatModeAsync(next_repeat(mode)))
         }
         SEEK.. => {
             let timeline = session.GetTimelineProperties()?;
@@ -472,7 +648,20 @@ pub fn show(track: Track, cfg: &Config, detail: Detail) -> Vec<Element> {
     let mini = detail == Detail::Mini;
     let progress = track.clock.map(|c| c.progress(track.playing, Instant::now()));
     let subtitle = track.complaint().unwrap_or_else(|| track.artist.clone());
-    let text = Element::Text { title: track.title.clone(), subtitle, max_width: media.max_width, action: OPEN };
+    let (style, max_width) = (if style == "lirik" && track.lyrics.is_none() { "teks" } else { style }, media.max_width);
+    let text = match (&track.lyrics, track.position()) {
+        (Some(lyrics), Some(position)) if track.trouble.is_none() => {
+            let about = if track.artist.is_empty() { track.title.clone() } else { format!("{} · {}", track.title, track.artist) };
+            let (line, below) = match (lyrics.now(position), lyrics.coming(position)) {
+                (Some(line), Some(coming)) if style == "lirik" => (line.into(), coming.into()),
+                (Some(line), _) => (line.into(), about),
+                // Sebelum mulai bernyanyi, dan saat musiknya saja.
+                _ => (track.title.clone(), track.artist.clone()),
+            };
+            Element::Lyric { line, below, max_width: max_width.max(LYRIC_WIDTH), action: OPEN }
+        }
+        _ => Element::Text { title: track.title.clone(), subtitle, max_width, action: OPEN },
+    };
     // Tombol yang tidak berlaku digambar redup dan tidak bereaksi.
     let button = |glyph, on: bool, action| Element::Button { glyph, on, action: if on { action } else { NOTHING } };
     let previous = button('\u{E892}', track.previous, PREVIOUS);
@@ -501,6 +690,9 @@ pub fn show(track: Track, cfg: &Config, detail: Detail) -> Vec<Element> {
         ("kontrol", Detail::Full) => vec![disc, previous, toggle, next],
         ("kontrol", Detail::Compact) => vec![disc, toggle],
         ("kontrol", Detail::Mini) => vec![toggle],
+        ("lirik", Detail::Full) => vec![text, toggle],
+        ("lirik", Detail::Compact) => vec![text],
+        ("lirik", Detail::Mini) => vec![Element::Icon { glyph: '\u{E8D6}', action: OPEN }],
         (_, Detail::Full) => vec![song, text, previous, toggle, next],
         (_, Detail::Compact) => vec![song, text],
         (_, Detail::Mini) => vec![song],
@@ -527,7 +719,13 @@ pub fn example() -> Track {
         app: String::new(),
         sources: 1,
         trouble: None,
+        lyrics: None,
     }
+}
+
+/// Lagu contoh lengkap dengan lirik contoh.
+pub fn example_with_lyrics() -> Track {
+    Track { lyrics: Some(Arc::new(Lyrics::example())), ..example() }
 }
 
 impl Module for Media {
@@ -547,6 +745,15 @@ impl Module for Media {
         STYLES
     }
 
+    fn set_style(&self, key: &str, cfg: &mut Config) {
+        cfg.styles.insert(self.id().into(), key.into());
+        cfg.media.lyrics |= key == "lirik";
+    }
+
+    fn example(&self, cfg: &Config, detail: Detail) -> Vec<Element> {
+        show(if cfg.media.lyrics { example_with_lyrics() } else { example() }, cfg, detail)
+    }
+
     fn resting(&self, _cfg: &Config) -> bool {
         let track = self.track.lock().unwrap();
         track.as_ref().and_then(|t| t.paused).is_some_and(|since| since.elapsed() > REST_AFTER)
@@ -563,6 +770,12 @@ impl Module for Media {
             std::thread::spawn(move || run(&shared, &own_sender, &inbox));
             self.worker = Some(sender);
         }
+        // Jendela pengaturan hanya butuh pratinjau, jadi tidak ikut bertanya ke internet.
+        let lyrics = (cfg.media.lyrics && cfg.shows(self.id()) && !platform::is_settings(), cfg.media.lyrics_browser);
+        if let Some(worker) = self.worker.as_ref().filter(|_| lyrics != self.lyrics) {
+            let _ = worker.send(Message::Lyrics(lyrics.0, lyrics.1));
+            self.lyrics = lyrics;
+        }
         None
     }
 
@@ -574,7 +787,7 @@ impl Module for Media {
             return Clicked::Done;
         }
         if let Some(worker) = &self.worker {
-            let _ = worker.send(Message::Command(action));
+            command(&self.track, worker, Message::Command(action));
         }
         Clicked::Done
     }
@@ -593,6 +806,7 @@ impl Module for Media {
             MenuEntry::new("", "Tampilkan progres lagu", 1, cfg.media.progress),
             MenuEntry::new("", "Latar kartu", 2, cfg.media.card),
             MenuEntry::new("", "Buka detail saat mouse diarahkan", 3, cfg.media.open_on_hover),
+            MenuEntry::new("", "Lirik berjalan", 4, cfg.media.lyrics),
         ]
     }
 
@@ -602,6 +816,7 @@ impl Module for Media {
             0 => &mut media.cover,
             1 => &mut media.progress,
             2 => &mut media.card,
+            4 => &mut media.lyrics,
             _ => &mut media.open_on_hover,
         };
         *option = !*option;
@@ -630,12 +845,83 @@ mod tests {
             app: "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into(),
             sources: 1,
             trouble: None,
+            lyrics: None,
         }
+    }
+
+    /// Perintah yang hasilnya belum terlihat, dikirim saat `before` masih tampil.
+    fn sent(command: u32, before: Track) -> Pending {
+        let mut wanted = before.clone();
+        wanted.expect(command);
+        Pending { command, before, wanted, until: Instant::now(), insisted: false }
+    }
+
+    #[test]
+    fn buttons_answer_before_the_player_does() {
+        let old = track(true, 66);
+        let waiting = sent(TOGGLE, old.clone());
+        // Selama pemutarnya belum menuruti, yang tampil sudah jeda, di tempat yang sama.
+        let mut shown = old.clone();
+        waiting.preview(&mut shown);
+        assert!(!shown.playing && shown.position().unwrap().as_secs() == 66 && !waiting.obeyed(&old));
+        assert!(waiting.obeyed(&track(false, 66)));
+        // Ditekan lagi sebelum sempat menuruti: kembali ke semula.
+        let mut twice = waiting.wanted.clone();
+        twice.expect(TOGGLE);
+        assert!(twice.playing);
+        let mut shown = old.clone();
+        sent(SEEK + 100, old.clone()).preview(&mut shown);
+        assert_eq!(shown.position().unwrap().as_secs(), 100);
+        shown.expect(SHUFFLE);
+        shown.expect(REPEAT);
+        assert_eq!((shown.shuffle, shown.repeat), (Some(true), Some(Repeat::List)));
+        let mut locked = Track { toggle: false, ..old };
+        locked.expect(TOGGLE);
+        assert!(locked.playing);
+    }
+
+    #[test]
+    fn lyrics_are_asked_once_per_song_and_never_for_browsers() {
+        let now = Instant::now();
+        let mut singer = Singer::default();
+        let song = track(true, 1);
+        assert!(singer.follow(&song, now).is_none() && singer.ask_at.is_none());
+        singer.on = true;
+        singer.follow(&song, now);
+        assert!(singer.request(&song, now).is_none());
+        singer.follow(&song, now + Duration::from_secs(1));
+        let asked = singer.request(&song, now + SETTLE).unwrap();
+        assert_eq!((asked.title.as_str(), asked.seconds), ("Lagu", Some(200)));
+        assert!(singer.request(&song, now + Duration::from_secs(99)).is_none());
+        singer.answer(asked, Ok(Some(Arc::new(Lyrics::example()))), now);
+        assert!(singer.follow(&song, now).is_some());
+        let video = Track { app: "Chrome".into(), title: "Video".into(), ..song };
+        assert!(singer.follow(&video, now).is_none() && singer.ask_at.is_none());
+        singer.browsers = true;
+        singer.follow(&video, now);
+        assert!(singer.ask_at.is_some());
+    }
+
+    #[test]
+    fn the_sung_line_replaces_the_title() {
+        let cfg = Config::default();
+        let line = |t: Track| match &show(t, &cfg, Detail::Full)[1] {
+            Element::Lyric { line, below, .. } => (line.clone(), below.clone()),
+            other => panic!("{other:?}"),
+        };
+        let text = "Baris yang sedang dinyanyikan";
+        assert_eq!(line(example_with_lyrics()), (text.into(), "Judul lagu · Penyanyi".into()));
+        let mut cfg = Config::default();
+        Media::default().set_style("lirik", &mut cfg);
+        assert!(cfg.media.lyrics);
+        let views = [example_with_lyrics(), example()].map(|t| show(t, &cfg, Detail::Full));
+        assert!(matches!(&views[0][0], Element::Lyric { line, below, .. } if line == text && below == "Baris berikutnya"));
+        assert!(matches!(&views[1][0], Element::Text { title, .. } if title == "Judul lagu"));
     }
 
     #[test]
     fn a_player_that_ignores_buttons_is_noticed() {
-        let pending = |command| Pending { command, before: track(false, 66), until: Instant::now(), insisted: false };
+        let pending = |command| sent(command, track(false, 66));
         let same = track(false, 66);
         for command in [TOGGLE, NEXT, PREVIOUS, SHUFFLE, REPEAT, SEEK + 10] {
             assert!(!pending(command).obeyed(&same), "{command}");
@@ -657,7 +943,7 @@ mod tests {
 
     #[test]
     fn unavailable_buttons_do_nothing() {
-        let media = Media { track: Arc::new(Mutex::new(Some(track(false, 66)))), worker: None };
+        let media = Media { track: Arc::new(Mutex::new(Some(track(false, 66)))), worker: None, lyrics: (false, false) };
         let view = media.view(&Config::default(), Detail::Full);
         assert_eq!(view.iter().skip(2).map(Element::action).collect::<Vec<_>>(), [NOTHING, TOGGLE, NEXT]);
     }

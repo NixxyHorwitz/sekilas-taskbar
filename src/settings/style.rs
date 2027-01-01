@@ -1,5 +1,6 @@
 //! Warna, huruf, dan komponen kecil untuk jendela pengaturan.
 
+use crate::paint::is_bright;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Layout, Margin,
     Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
@@ -310,11 +311,11 @@ pub fn field(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> Respons
     ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(width).margin(vec2(10.0, 7.0)))
 }
 
-/// Deretan warna siap pakai, ditambah pemilih warna bebas.
-pub fn color_row(ui: &mut Ui, value: &mut String, choices: &[(&str, &str)]) {
+/// Deretan warna siap pakai, ditambah pemilih warna bebas. `usual` adalah warna bawaannya, kalau tetap.
+pub fn color_row(ui: &mut Ui, value: &mut String, choices: &[(&str, &str)], usual: Option<u32>) {
     let p = Palette::of(ui);
     let current = crate::config::parse_color(value);
-    let mut custom = current.map_or([139, 155, 255], |c| [(c >> 16) as u8, (c >> 8) as u8, c as u8]);
+    let mut custom = current.or(usual).map_or([139, 155, 255], |c| [(c >> 16) as u8, (c >> 8) as u8, c as u8]);
     // Tata letaknya dari kanan, jadi pemilih bebas ditaruh lebih dulu.
     ui.spacing_mut().interact_size = vec2(34.0, 22.0);
     if ui.color_edit_button_srgb(&mut custom).on_hover_text("Warna bebas").changed() {
@@ -330,9 +331,14 @@ pub fn color_row(ui: &mut Ui, value: &mut String, choices: &[(&str, &str)]) {
                 ui.painter().circle_stroke(centre, 9.0, Stroke::new(1.0_f32, p.line));
             }
             None => {
-                ui.painter().circle_filled(centre, 9.0, p.field);
+                let ink = match usual {
+                    Some(color) if is_bright(color) => Color32::BLACK,
+                    Some(_) => Color32::WHITE,
+                    None => p.text,
+                };
+                ui.painter().circle_filled(centre, 9.0, usual.map_or(p.field, rgb));
                 ui.painter().circle_stroke(centre, 9.0, Stroke::new(1.0_f32, p.line));
-                ui.painter().text(centre, Align2::CENTER_CENTER, "A", strong(10.0), p.text);
+                ui.painter().text(centre, Align2::CENTER_CENTER, "A", strong(10.0), ink);
             }
         }
         if value.eq_ignore_ascii_case(code) {

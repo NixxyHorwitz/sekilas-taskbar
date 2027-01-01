@@ -1,12 +1,17 @@
 //! Detail lagu yang sedang diputar, lengkap dengan kontrolnya.
 
-use super::{Painter, Panel, Response};
+use super::{Painter, Panel, Response, ease};
 use crate::canvas::Area;
 use crate::config::Config;
 use crate::modules::Module;
-use crate::modules::media::{Clock, Message, NEXT, PLAYER, PREVIOUS, REPEAT, SEEK, SEEK_STEPS, SHUFFLE, SOURCE, Shared, TOGGLE, Track};
+use crate::lyrics::Lyrics;
+use crate::modules::media::{
+    Clock, Message, NEXT, PLAYER, PREVIOUS, REPEAT, SEEK, SEEK_STEPS, SHUFFLE, SOURCE, Shared, TOGGLE, Track, command,
+};
+use crate::platform;
 use crate::render::{Face, Theme};
 use crate::touch::Feel;
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 use windows::Media::MediaPlaybackAutoRepeatMode as Repeat;
@@ -21,13 +26,90 @@ const CONTROLS: f32 = 50.0;
 const PROGRESS: f32 = 73.0;
 /// Baris keterangan saat pemutarnya bermasalah.
 const NOTE: f32 = 30.0;
+/// Lirik tampil di atas kontrolnya, supaya tombolnya tidak bergeser saat liriknya datang.
+const LYRICS: f32 = 158.0;
+const LINE_GAP: f32 = 9.0;
+/// Klik di baris lirik nomor `aksi - LINE`.
+const LINE: u32 = 20_000;
+/// Lama pergeseran ke baris berikutnya.
+const GLIDE: Duration = Duration::from_millis(380);
+/// Setelah digulir sendiri, liriknya kembali mengikuti lagu sesudah selama ini.
+const LOOK_AROUND: Duration = Duration::from_secs(4);
 
 pub struct MediaPanel {
     track: Shared,
     worker: Sender<Message>,
     /// Yang terakhir digambar, supaya hanya digambar ulang kalau ada yang berubah.
-    drawn: Option<(Option<Track>, u64)>,
+    drawn: Option<(Option<Track>, u64, Option<usize>)>,
+    sheet: Sheet,
 }
+
+/// Gulungan lirik. Semua ukuran dalam piksel layar.
+#[derive(Default)]
+struct Sheet {
+    lyrics: Option<Arc<Lyrics>>,
+    /// Tinggi tiap baris, dihitung sekali per lagu.
+    heights: Vec<f32>,
+    dpi: f32,
+    /// Jarak gulir yang dituju, yang ditinggalkan, dan kapan mulai bergeser.
+    target: f32,
+    from: f32,
+    started: Option<Instant>,
+    /// Kapan terakhir digulir sendiri oleh pengguna.
+    held: Option<Instant>,
+}
+
+impl Sheet {
+    fn offset(&self) -> f32 {
+        self.started.map_or(self.target, |start| self.from + (self.target - self.from) * ease(start, GLIDE))
+    }
+
+    fn gliding(&self) -> bool {
+        self.started.is_some_and(|start| start.elapsed() < GLIDE)
+    }
+
+    fn looking(&self) -> bool {
+        self.held.is_some_and(|at| at.elapsed() < LOOK_AROUND)
+    }
+
+    fn total(&self) -> f32 {
+        self.heights.iter().sum()
+    }
+
+    /// Menyiapkan lirik lagu ini, dan bergeser ke baris yang sedang dinyanyikan.
+    fn follow(&mut self, theme: &Theme, lyrics: &Arc<Lyrics>, line: Option<usize>, room: (f32, f32)) {
+        let fresh = self.lyrics.as_ref().is_none_or(|old| !Arc::ptr_eq(old, lyrics)) || self.dpi != theme.px(1.0);
+        if fresh {
+            let height = |text: &str| theme.paragraph_height(Face::Strong, LYRIC, text, room.0) + theme.px(LINE_GAP);
+            let heights = lyrics.0.iter().map(|l| height(if l.text.is_empty() { PAUSE } else { &l.text }).ceil()).collect();
+            *self = Self { lyrics: Some(lyrics.clone()), heights, dpi: theme.px(1.0), ..Self::default() };
+        }
+        if self.looking() {
+            return;
+        }
+        self.held = None;
+        // Barisnya sedikit di atas tengah, jadi yang akan datang lebih banyak terlihat.
+        let at = line.unwrap_or(0);
+        let target = self.heights[..at].iter().sum::<f32>() + self.heights[at] / 2.0 - room.1 * 0.42;
+        if (target - self.target).abs() > 0.5 {
+            self.from = self.offset();
+            self.target = target;
+            self.started = (!fresh && platform::animations()).then(Instant::now);
+        }
+    }
+
+    fn scroll(&mut self, pixels: f32) {
+        if self.lyrics.is_some() {
+            let last = self.total() - self.heights.last().copied().unwrap_or(0.0);
+            self.target = (self.offset() + pixels).clamp(0.0, last.max(0.0));
+            (self.started, self.held) = (None, Some(Instant::now()));
+        }
+    }
+}
+
+const LYRIC: f32 = 14.0;
+/// Penanda bagian tanpa nyanyian.
+const PAUSE: &str = "♪";
 
 fn clock_text(time: Duration) -> String {
     let secs = time.as_secs();
@@ -42,18 +124,57 @@ fn second(track: Option<&Track>) -> u64 {
     track.and_then(|t| t.clock.map(|c| c.position(t.playing, Instant::now()).as_secs())).unwrap_or(0)
 }
 
+fn sung(track: Option<&Track>) -> Option<usize> {
+    track.and_then(|t| t.lyrics.as_ref()?.index(t.position()?))
+}
+
 impl MediaPanel {
     pub fn new(track: Shared, worker: Sender<Message>) -> Self {
-        Self { track, worker, drawn: None }
+        Self { track, worker, drawn: None, sheet: Sheet::default() }
     }
 
-    fn paint_track(&self, p: &mut Painter, frame: Area, track: &Track) {
+    fn paint_lyrics(&mut self, p: &mut Painter, a: Area, track: &Track, lyrics: &Arc<Lyrics>) {
+        let theme = p.theme;
+        let line = track.position().and_then(|at| lyrics.index(at));
+        let width = a.w - p.px(2.0 * (PAD + 6.0));
+        self.sheet.follow(theme, lyrics, line, (width, a.h));
+        p.clip(Some(a));
+        let mut y = a.y - self.sheet.offset();
+        for (k, (words, &height)) in lyrics.0.iter().zip(&self.sheet.heights).enumerate() {
+            let row = Area::new(a.x + p.px(PAD), y, a.w - p.px(2.0 * PAD), height);
+            y += height;
+            if row.y + row.h < a.y || row.y > a.y + a.h {
+                continue;
+            }
+            let pointed = track.seekable && p.hit(row, LINE + k as u32);
+            if pointed {
+                p.canvas.fill(row, p.px(6.0), theme.ink(0x10));
+            }
+            // Makin dekat ke tepi makin pudar, jadi barisnya tidak terlihat terpotong.
+            let middle = row.y + row.h / 2.0;
+            let edge = ((middle - a.y).min(a.y + a.h - middle) / p.px(30.0)).clamp(0.0, 1.0);
+            let ink = if Some(k) == line { 255.0 } else if pointed { 210.0 } else { 120.0 };
+            let text = if words.text.is_empty() { PAUSE } else { &words.text };
+            let place = Area::new(row.x + p.px(6.0), row.y + p.px(LINE_GAP / 2.0), width, height);
+            p.canvas.paragraph(theme.font(Face::Strong, LYRIC), text, place, theme.ink((ink * edge) as u32));
+        }
+        p.clip(None);
+        p.canvas.fill(Area::new(a.x + p.px(PAD), a.y + a.h, a.w - p.px(2.0 * PAD), 1.0), 0.0, theme.ink(0x18));
+    }
+
+    fn paint_track(&mut self, p: &mut Painter, whole: Area, track: &Track) {
         let theme = p.theme;
         if let Some(cover) = &track.cover {
             // Warna sampulnya merembes pelan ke latar.
             let tint = cover.tint();
-            let inner = Area::new(frame.x + 1.0, frame.y + 1.0, frame.w - 2.0, frame.h - 2.0);
-            p.canvas.gradient(inner, p.px(11.0), (0x7000_0000 | tint, tint), (frame.y, frame.y + frame.h * 0.8));
+            let inner = Area::new(whole.x + 1.0, whole.y + 1.0, whole.w - 2.0, whole.h - 2.0);
+            p.canvas.gradient(inner, p.px(11.0), (0x7000_0000 | tint, tint), (whole.y, whole.y + whole.h * 0.8));
+        }
+        let mut frame = whole;
+        if let Some(lyrics) = &track.lyrics {
+            let above = Area { y: whole.y + p.px(6.0), h: p.px(LYRICS - 8.0), ..whole };
+            self.paint_lyrics(p, above, track, lyrics);
+            (frame.y, frame.h) = (whole.y + p.px(LYRICS).round(), whole.h - p.px(LYRICS).round());
         }
         let size = p.px(COVER).round();
         let square = Area::new((frame.x + p.px(PAD)).round(), (frame.y + p.px(PAD)).round(), size, size);
@@ -176,8 +297,10 @@ impl MediaPanel {
 impl Panel for MediaPanel {
     fn size(&self, theme: &Theme) -> (f32, f32) {
         let height = match &*self.track.lock().unwrap() {
-            Some(track) if track.trouble.is_some() => HEIGHT + NOTE,
-            Some(_) => HEIGHT,
+            Some(track) => {
+                let extra = |on, height| if on { height } else { 0.0 };
+                HEIGHT + extra(track.trouble.is_some(), NOTE) + extra(track.lyrics.is_some(), LYRICS)
+            }
             None => 56.0,
         };
         (theme.px(WIDTH).round(), theme.px(height).round())
@@ -189,8 +312,8 @@ impl Panel for MediaPanel {
             Some(track) => self.paint_track(p, frame, track),
             None => p.text((Face::Text, 13.0), "Tidak ada lagu yang diputar", frame, p.theme.ink(0xB0), DT_CENTER),
         }
-        let at = second(track.as_ref());
-        self.drawn = Some((track, at));
+        let (at, line) = (second(track.as_ref()), sung(track.as_ref()));
+        self.drawn = Some((track, at, line));
     }
 
     fn click(&mut self, action: u32) -> Response {
@@ -200,14 +323,33 @@ impl Panel for MediaPanel {
             }
             return Response::Close;
         }
-        let _ = self.worker.send(Message::Command(action));
+        let message = match action.checked_sub(LINE) {
+            Some(line) => {
+                let track = self.track.lock().unwrap();
+                let lyrics = track.as_ref().and_then(|t| t.lyrics.as_ref());
+                let Some(line) = lyrics.and_then(|l| l.0.get(line as usize)) else { return Response::Stay };
+                self.sheet.held = None;
+                Message::Jump(line.at)
+            }
+            None => Message::Command(action),
+        };
+        command(&self.track, &self.worker, message);
         Response::Stay
+    }
+
+    fn scroll(&mut self, pixels: f32) {
+        self.sheet.scroll(pixels);
+    }
+
+    fn moving(&self) -> bool {
+        self.sheet.gliding()
     }
 
     fn refresh(&mut self, _modules: &[Box<dyn Module>], _cfg: &Config) -> bool {
         let track = self.track.lock().unwrap();
-        let at = second(track.as_ref());
-        self.drawn.as_ref().is_none_or(|(old, was)| *old != *track || *was != at)
+        let (at, line) = (second(track.as_ref()), sung(track.as_ref()));
+        let returning = self.sheet.held.is_some() && !self.sheet.looking();
+        returning || self.drawn.as_ref().is_none_or(|(old, was, before)| *old != *track || *was != at || *before != line)
     }
 }
 
@@ -256,6 +398,32 @@ mod tests {
             }
             std::fs::write(std::env::temp_dir().join(format!("rasa-{name}.ppm")), text).unwrap();
         }
+    }
+
+    /// Pop-up lagu dengan lirik contoh, di tengah pergeseran dan sesudahnya.
+    #[test]
+    fn lyrics_scroll_with_the_song_and_jump_on_click() {
+        use crate::modules::media::example_with_lyrics;
+        use crate::popup::tests::render;
+        let (sender, inbox) = std::sync::mpsc::channel();
+        let line = |k: u64| crate::lyrics::Line { at: Duration::from_secs(k * 10), text: format!("Baris nomor {k} yang cukup panjang untuk dilipat jadi dua") };
+        let lyrics = Lyrics((0..30).map(line).collect());
+        let mut track = example_with_lyrics();
+        (track.seekable, track.lyrics) = (true, Some(Arc::new(lyrics)));
+        track.jump(Duration::from_secs(105));
+        let shared: Shared = Arc::new(std::sync::Mutex::new(Some(track)));
+        let mut panel = MediaPanel::new(shared.clone(), sender);
+        let (hits, ..) = render(&mut panel, None);
+        assert!(hits.iter().any(|h| h.1 == LINE + 10) && !hits.iter().any(|h| h.1 == LINE + 29));
+        assert!(hits.iter().any(|h| h.1 == TOGGLE));
+        // Lompat langsung terlihat, tanpa menunggu pemutarnya.
+        panel.click(LINE + 12);
+        assert_eq!(shared.lock().unwrap().as_ref().unwrap().position().unwrap().as_secs(), 120);
+        assert!(matches!(inbox.try_recv(), Ok(Message::Jump(at)) if at.as_secs() == 120));
+        panel.scroll(-99_999.0);
+        assert!(panel.sheet.looking() && panel.sheet.offset() == 0.0);
+        let (hits, ..) = render(&mut panel, None);
+        assert!(hits.iter().any(|h| h.1 == LINE));
     }
 
     #[test]

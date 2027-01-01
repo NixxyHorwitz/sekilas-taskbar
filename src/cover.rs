@@ -8,9 +8,10 @@ use windows::core::{Interface, Result};
 const SMALL: u32 = 72;
 const LARGE: u32 = 192;
 
-/// Gambar persegi dalam ARGB premultiplied, baris demi baris.
+/// Gambar dalam ARGB premultiplied, baris demi baris. Sampul lagu selalu persegi.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Picture {
+    /// Lebarnya. Tingginya mengikuti banyaknya piksel.
     pub side: u32,
     pub pixels: Vec<u32>,
 }

@@ -6,11 +6,15 @@
 pub mod actions;
 pub mod audio;
 pub mod calendar;
+pub mod clipboard;
 pub mod drawer;
+pub mod guard;
 mod input;
 pub mod media;
 pub mod menu;
 pub mod prayer;
+pub mod privacy;
+pub mod quake;
 pub mod system;
 pub mod todo;
 pub mod update;
@@ -19,9 +23,11 @@ pub mod weather;
 use crate::canvas::{Area, Canvas};
 use crate::config::Config;
 use crate::modules::Module;
+use crate::paint::Coat;
 use crate::platform;
 use crate::render::{BRAND, Face, Theme};
 use crate::touch::{Feel, Touch, Touched};
+use crate::widget::FRAME_MS;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -39,6 +45,8 @@ pub enum Response {
     Settings(&'static str),
     /// Teruskan klik ke modul dengan indeks ini.
     Press(usize, u32),
+    /// Tutup, lalu tempelkan salinan ini di aplikasi yang tadi dipakai.
+    Paste(String),
     /// Jalankan perintah dari menu klik kanan.
     Run { command: menu::Command, close: bool },
 }
@@ -46,6 +54,8 @@ pub enum Response {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Key {
     Enter,
+    Up,
+    Down,
     Left,
     Right,
     Home,
@@ -59,15 +69,24 @@ pub trait Panel {
     fn paint(&mut self, p: &mut Painter, frame: Area);
     fn click(&mut self, action: u32) -> Response;
     fn key(&mut self, _key: Key) {}
+    /// Yang harus dilakukan setelah sebuah tombol ditekan.
+    fn reply(&mut self) -> Response {
+        Response::Stay
+    }
     fn typed(&mut self, _character: char) {}
     fn scroll(&mut self, _pixels: f32) {}
     /// Bagian ini bisa ditarik, seperti penggeser volume.
     fn drags(&self, _action: u32) -> bool {
         false
     }
-    /// Ada batang lagu yang bergerak.
-    fn beats(&self) -> bool {
-        false
+    /// Jeda antar gambar dalam milidetik, selama ada yang bergerak terus.
+    fn pace(&self) -> Option<u32> {
+        None
+    }
+    /// Menggambar ulang bagian yang bergerak saja, lalu mengembalikan letaknya. `None` berarti
+    /// seluruh pop-up harus digambar.
+    fn live(&mut self, _p: &mut Painter, _frame: Area) -> Option<Area> {
+        None
     }
     /// Sedang ada gerakan yang perlu digambar terus.
     fn moving(&self) -> bool {
@@ -95,6 +114,11 @@ pub trait Panel {
     }
 }
 
+/// Warna dasar pop-up.
+fn backdrop(theme: &Theme) -> u32 {
+    if theme.is_light() { 0xFFFBFBFD } else { 0xFF1D1E24 }
+}
+
 /// Alat gambar untuk isi pop-up. Mencatat juga bagian mana yang bisa diklik.
 pub struct Painter<'a> {
     pub canvas: &'a mut Canvas,
@@ -115,6 +139,10 @@ impl<'a> Painter<'a> {
 
     pub fn px(&self, value: f32) -> f32 {
         self.theme.px(value)
+    }
+
+    pub fn back(&self) -> u32 {
+        backdrop(self.theme)
     }
 
     /// Biru ikon Sekilas, disesuaikan supaya terbaca di latar pop-up.
@@ -200,6 +228,10 @@ pub struct Popup {
     pub focused: bool,
     /// Berapa kali berturut-turut mouse terlihat di luar pop-up yang dibuka dengan hover.
     pub away: u32,
+    /// Dibuka dari notifikasi, jadi mouse-nya masih di tempat lain.
+    pub invited: bool,
+    /// Dibuka dengan shortcut, jadi shortcut yang sama menutupnya.
+    pub keyed: bool,
     panel: Box<dyn Panel>,
     canvas: Canvas,
     hits: Vec<(Area, u32)>,
@@ -215,10 +247,15 @@ pub struct Popup {
     at: POINT,
     /// Lebar gambar terakhir.
     width: i32,
+    /// Modul pemilik pop-up, yang warnanya dipakai.
+    pub owner: Option<&'static str>,
+    coat: Coat,
 }
 
 /// Lama animasi muncul.
 const OPENING: Duration = Duration::from_millis(150);
+/// Pop-up dari notifikasi ditunggu selama ini sebelum menutup sendiri.
+const PATIENCE: Duration = Duration::from_secs(20);
 
 /// Cepat di awal, melambat di akhir.
 pub fn ease(start: Instant, length: Duration) -> f32 {
@@ -241,6 +278,8 @@ impl Popup {
             pinned,
             focused: false,
             away: 0,
+            invited: false,
+            keyed: false,
             panel,
             canvas,
             hits: Vec::new(),
@@ -252,6 +291,8 @@ impl Popup {
             opened: Instant::now(),
             at: POINT::default(),
             width: 0,
+            owner: None,
+            coat: Coat::default(),
         })
     }
 
@@ -264,7 +305,7 @@ impl Popup {
 
         let frame = Area::new(margin, margin, width, height);
         let radius = theme.px(12.0);
-        let (back, edge) = if theme.is_light() { (0xFFFBFBFD, 0x22000000) } else { (0xFF1D1E24, 0x26FFFFFF) };
+        let (back, edge) = (backdrop(theme), if theme.is_light() { 0x22000000 } else { 0x26FFFFFF });
         self.canvas.shadow(Area { y: frame.y + theme.px(3.0), ..frame }, radius, theme.px(14.0), 0x70000000);
         self.canvas.fill(frame, radius, back);
         let inner = Area::new(frame.x + 1.0, frame.y + 1.0, frame.w - 2.0, frame.h - 2.0);
@@ -273,10 +314,12 @@ impl Popup {
 
         let now = Instant::now();
         self.touch.settle(now);
+        self.coat.wear(theme, &mut self.canvas);
         let mut painter = Painter::new(&mut self.canvas, theme, self.hover);
         painter.touched = self.touch.now(now);
         self.panel.paint(&mut painter, frame);
         (self.hits, self.keys) = (painter.hits, painter.keys);
+        Coat::default().wear(theme, &mut self.canvas);
 
         let gap = theme.px(LIFT) as i32;
         let centre = (widget.left + widget.right) / 2;
@@ -288,8 +331,33 @@ impl Popup {
         self.present(theme)
     }
 
+    /// Satu gambar berikutnya. Yang diam tidak ikut digambar kalau panelnya bisa memisahkannya.
+    pub fn step(&mut self, theme: &Theme) -> bool {
+        let margin = theme.px(MARGIN).round();
+        let (width, height) = self.panel.size(theme);
+        let size = self.canvas.size();
+        if (width + 2.0 * margin).ceil() as i32 != size.cx || (height + 2.0 * margin).ceil() as i32 != size.cy {
+            return false;
+        }
+        self.coat.wear(theme, &mut self.canvas);
+        let changed = self.panel.live(&mut Painter::new(&mut self.canvas, theme, self.hover), Area::new(margin, margin, width, height));
+        Coat::default().wear(theme, &mut self.canvas);
+        let Some(a) = changed else { return false };
+        let dirty = RECT {
+            left: a.x.floor() as i32,
+            top: a.y.floor() as i32,
+            right: (a.x + a.w).ceil() as i32,
+            bottom: (a.y + a.h).ceil() as i32,
+        };
+        self.send(theme, Some(dirty)).is_some()
+    }
+
     /// Menampilkan gambar terakhir. Animasi pembuka cukup mengulang bagian ini.
     pub fn present(&self, theme: &Theme) -> Option<()> {
+        self.send(theme, None)
+    }
+
+    fn send(&self, theme: &Theme, dirty: Option<RECT>) -> Option<()> {
         let shown = ease(self.opened, OPENING);
         let at = POINT { y: self.at.y + (theme.px(10.0) * (1.0 - shown)) as i32, ..self.at };
         let size = self.canvas.size();
@@ -301,9 +369,26 @@ impl Popup {
         };
         unsafe {
             let (dc, origin) = (self.canvas.dc(), POINT::default());
-            UpdateLayeredWindow(self.hwnd, None, Some(&at), Some(&size), dc, Some(&origin), COLORREF(0), Some(&blend), ULW_ALPHA)
+            let info = UPDATELAYEREDWINDOWINFO {
+                cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                pptDst: &at,
+                psize: &size,
+                hdcSrc: dc,
+                pptSrc: &origin,
+                pblend: &blend,
+                dwFlags: ULW_ALPHA,
+                prcDirty: dirty.as_ref().map_or(std::ptr::null(), |r| r),
+                ..Default::default()
+            };
+            UpdateLayeredWindowIndirect(self.hwnd, &info)
         }
         .ok()
+        .ok()
+    }
+
+    /// Masih memberi waktu supaya mouse sempat sampai ke sini.
+    pub fn expecting(&self) -> bool {
+        self.invited && self.opened.elapsed() < PATIENCE
     }
 
     pub fn opening(&self) -> bool {
@@ -315,7 +400,9 @@ impl Popup {
     }
 
     pub fn refresh(&mut self, modules: &[Box<dyn Module>], cfg: &Config) -> bool {
-        self.panel.refresh(modules, cfg)
+        let coat = self.owner.map_or(Coat::default(), |id| Coat::of(cfg, id).for_popup());
+        let dyed = std::mem::replace(&mut self.coat, coat.clone()) != coat;
+        self.panel.refresh(modules, cfg) || dyed
     }
 
     pub fn spin(&self) -> Option<f32> {
@@ -371,12 +458,13 @@ impl Popup {
         self.touch.release(Instant::now())
     }
 
-    pub fn beats(&self) -> bool {
-        self.panel.beats()
+    pub fn pace(&self) -> Option<u32> {
+        self.panel.pace().into_iter().chain(self.spin().map(|_| FRAME_MS)).min()
     }
 
-    pub fn key(&mut self, key: Key) {
+    pub fn key(&mut self, key: Key) -> Response {
         self.panel.key(key);
+        self.panel.reply()
     }
 
     pub fn typed(&mut self, unit: u16) {
@@ -425,6 +513,46 @@ mod tests {
         p.hit(Area::new(0.0, 0.0, 100.0, 10.0), 3);
         let seen: Vec<_> = p.hits.iter().map(|(a, id)| (a.y, a.h, *id)).collect();
         assert_eq!(seen, [(20.0, 10.0, 2), (0.0, 10.0, 3)]);
+    }
+
+    /// Keadaan yang jarang terjadi, dengan data contoh: `cargo test example_sheet -- --ignored`.
+    #[test]
+    #[ignore]
+    fn example_sheet() {
+        use crate::lyrics::{Line, Lyrics};
+        use crate::modules::{details::Process, media as song, privacy as private, stats::Sampler, weather as sky};
+        use std::sync::{Arc, Mutex};
+        let sampler = Sampler::start(&Config { modules: Vec::new(), ..Config::default() });
+        let words = ["Lampu kota mulai menyala", "Kita jalan pelan tanpa tujuan", "", "Dan kalau nanti hujan turun lagi sebelum kita sempat pulang", "Biar saja, kita berteduh", "Sampai reda"];
+        let lines = (0..18).map(|k| Line { at: Duration::from_secs(k * 8), text: words[k as usize % 6].into() }).collect();
+        let mut track = song::example_with_lyrics();
+        (track.lyrics, track.seekable) = (Some(Arc::new(Lyrics(lines))), true);
+        track.jump(Duration::from_secs(74));
+        let (sender, _inbox) = std::sync::mpsc::channel();
+        let rain = sky::Rain { start: crate::store::universal() - 5, amounts: vec![0.0, 0.0, 0.3, 1.2, 4.0, 2.5, 0.8, 0.3, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0] };
+        let hour = |k: u32| sky::Hour { time: format!("{:02}:00", 14 + k % 10), code: 61, night: false, temperature: 28.0 };
+        let day = |k: i64| sky::Day { date: crate::store::today() + k, code: 80, high: 32.0, low: 24.0, rain: 70.0 };
+        let report = sky::Report {
+            city: "Jakarta".into(), temperature: 29.0, feels_like: 33.0, humidity: 80.0, wind: 9.0, code: 3, night: false,
+            hours: (0..16).map(hour).collect(), days: (0..6).map(day).collect(), rain,
+        };
+        let app = |name: &str, cpu, megabytes: u64| Process { name: name.into(), cpu, memory: megabytes << 20, count: 1 };
+        let apps = [app("chrome", 12.0, 4200), app("code", 4.0, 1900), app("discord", 1.0, 620), app("spotify", 2.0, 410), app("explorer", 0.0, 210)];
+        let used = |app: &str, device, active, ago| private::Use { app: app.into(), device, active, since: crate::store::universal() - ago };
+        let uses = vec![used("Zoom", private::Device::Microphone, true, 2), used("Zoom", private::Device::Camera, true, 2), used("Chrome", private::Device::Microphone, false, 300)];
+        let mut panels: Vec<(&str, Box<dyn Panel>)> = vec![
+            ("lirik", Box::new(media::MediaPanel::new(Arc::new(Mutex::new(Some(track))), sender))),
+            ("hujan", Box::new(weather::WeatherPanel::new(Arc::new(Mutex::new(sky::State::Ready(report))), &Default::default()))),
+            ("tugas", Box::new(todo::TodoPanel::example())),
+            ("penjaga", Box::new(guard::GuardPanel::example(sampler, &apps))),
+            ("clipboard", Box::new(clipboard::tests::example().0)),
+            ("privasi", Box::new(privacy::PrivacyPanel::new(Arc::new(Mutex::new(uses))))),
+        ];
+        for (name, panel) in &mut panels {
+            for light in [false, true] {
+                save(panel.as_mut(), light, &format!("contoh-{name}"));
+            }
+        }
     }
 
     /// Menyimpan gambar panel ke folder sementara.

@@ -5,6 +5,7 @@ use crate::canvas::{Area, Canvas};
 use crate::config::TimerStyle;
 use crate::modules::{Detail, Timer};
 use crate::render::{Face, Theme};
+use crate::paint::is_bright;
 use crate::sky::{blend, capsule, circle};
 use windows::Win32::Graphics::Gdi::{DT_CENTER, DT_LEFT, DT_RIGHT};
 
@@ -283,8 +284,13 @@ impl Theme {
 
     fn still_card(&self, canvas: &mut Canvas, a: Area, text: &str, size: f32, ink: u32) {
         let radius = self.px(4.0);
-        let colors = if self.is_light() { (0xFFFFFFFF, 0xFFE9EBF0) } else { (0xFF3A3C44, 0xFF26272D) };
+        let colors = if self.is_light() { (0xFFFDFDFE, 0xFFE9EBF0) } else { (0xFF3A3C44, 0xFF26272D) };
         canvas.gradient(a, radius, colors, (a.y, a.y + a.h));
+        let ink = match canvas.dyed(colors.0) {
+            same if same == colors.0 => ink,
+            new if is_bright(new) => 0xFF1A_1B20,
+            _ => 0xFFFF_FFFF,
+        };
         canvas.text(self.font(Face::Strong, size), text, a, ink, DT_CENTER);
         // Engsel di tengah kartu.
         let seam = Area::new(a.x, a.y + a.h / 2.0 - self.px(0.5), a.w, self.px(1.0));

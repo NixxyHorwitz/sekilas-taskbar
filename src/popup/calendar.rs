@@ -90,7 +90,7 @@ impl Panel for CalendarPanel {
                 p.canvas.ring(centre, radius, p.px(1.5), 1.0, accent);
             }
             let ink = match (day == today, month == self.month.1, k % 7 == 6) {
-                (true, ..) => 0xFFFFFFFF,
+                (true, ..) => p.canvas.on(BRAND),
                 (_, false, _) => theme.ink(0x50),
                 // Minggu selalu merah, seperti kalender dinding.
                 (_, _, true) => if theme.is_light() { 0xFFC62F33 } else { 0xFFFF7A78 },

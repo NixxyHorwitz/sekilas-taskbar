@@ -5,15 +5,17 @@
 //! macet. Karena itu semua pekerjaan lambat ada di thread lain (lihat `modules`).
 
 use crate::canvas::Canvas;
+use crate::clips::Job;
 use crate::config::{Config, Display, ZOOM};
 use crate::layout::{Space, Spot};
 use crate::lineup::Lineup;
-use crate::modules::{self, Clicked, Element, Module};
+use crate::modules::{self, Clicked, Element, Module, clipboard};
 use crate::popup::menu::{Command, MenuPanel};
 use crate::popup::update::UpdatePanel;
 use crate::popup::{Key, Panel, Popup, Response};
-use crate::render::{Fold, Hit, TARGET, Theme, Widths};
+use crate::render::{Fold, Hit, Icon, TARGET, Theme, Widths};
 use crate::taskbar::{self, Taskbar};
+use crate::paint::Coat;
 use crate::platform;
 use crate::touch::Touch;
 use crate::update;
@@ -26,7 +28,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL,
-    VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -64,8 +66,6 @@ const TOUCH: usize = 7;
 const FOLD_TIME: Duration = Duration::from_millis(380);
 /// Lama modul ditahan di atas modul lain sebelum keduanya digabung.
 const HOLD_MS: u32 = 450;
-/// Batang lagu cukup digambar beberapa kali per detik.
-const BEAT_MS: u32 = 110;
 
 /// Jeda antar gambar animasi pop-up, yang hanya berjalan sepersekian detik.
 const MOTION_MS: u32 = 15;
@@ -103,19 +103,63 @@ struct App {
     popup: Option<Popup>,
     /// Pop-up yang baru tertutup karena taskbar diklik, supaya klik itu tidak membukanya lagi.
     closed: Option<(usize, Instant)>,
+    /// Jendela yang dipakai sebelum pop-up dibuka, tempat salinan akan ditempel.
+    before: HWND,
     /// Modul yang sedang ditunjuk mouse dan akan dibuka pop-upnya.
     waiting: Option<usize>,
     /// Kapan mencari versi baru lagi.
     next_check: Instant,
     /// Versi yang sudah diberitahukan sejak widget menyala.
     announced: String,
-    /// Notifikasi terakhir adalah tentang versi baru, jadi mengkliknya membuka tawarannya.
-    offering: bool,
+    /// Isi notifikasi terakhir, yang dibuka kalau notifikasinya diklik.
+    topic: Topic,
     /// Tempat ikon tray, untuk menempatkan menu umum.
     tray: RECT,
     /// Waktu gambar animasi terakhir dan jedanya. Kosong berarti timernya mati.
     frame: Option<(Instant, u32)>,
     fullscreen: bool,
+}
+
+/// Modul yang ikonnya bergerak, yaitu cuaca dan kipas. Isinya yang diam disimpan, jadi tiap gerakan cukup
+/// mengganti kotak ikonnya.
+struct Live {
+    canvas: Canvas,
+    icon: Icon,
+    /// Yang ada di belakang ikonnya.
+    below: Vec<u32>,
+}
+
+impl Live {
+    /// Mengembalikan bagian yang berubah.
+    fn step(&mut self, theme: &Theme, coat: &Coat) -> RECT {
+        let area = self.canvas.paste(self.icon.a, &self.below);
+        coat.wear(theme, &mut self.canvas);
+        theme.draw_icon(&mut self.canvas, &self.icon);
+        Coat::default().wear(theme, &mut self.canvas);
+        area
+    }
+}
+
+/// Menyerahkan gambar modul ke Windows. Kalau `dirty` ada, hanya bagian itu yang berubah.
+fn send(hwnd: HWND, canvas: &Canvas, dirty: Option<&RECT>) {
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+        ..Default::default()
+    };
+    let (size, origin) = (canvas.size(), POINT::default());
+    let info = UPDATELAYEREDWINDOWINFO {
+        cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+        psize: &size,
+        hdcSrc: canvas.dc(),
+        pptSrc: &origin,
+        pblend: &blend,
+        dwFlags: ULW_ALPHA,
+        prcDirty: dirty.map_or(std::ptr::null(), |r| r),
+        ..Default::default()
+    };
+    let _ = unsafe { UpdateLayeredWindowIndirect(hwnd, &info) };
 }
 
 /// Window milik satu modul beserta apa yang sedang ditampilkannya.
@@ -126,6 +170,10 @@ struct Slot {
     levels: Vec<Vec<Element>>,
     widths: Vec<Widths>,
     zoom: f32,
+    coat: Coat,
+    /// Kapan gerakannya terakhir digambar.
+    moved: Option<Instant>,
+    live: Option<Live>,
     spot: Option<Spot>,
     hits: Vec<Hit>,
     /// Aksi yang sedang ditunjuk mouse.
@@ -168,6 +216,19 @@ impl Slot {
     fn elements(&self) -> &[Element] {
         self.spot.and_then(|spot| self.levels.get(spot.level)).map_or(&[], Vec::as_slice)
     }
+
+    fn pace(&self) -> Option<u32> {
+        self.elements().iter().filter_map(Element::pace).min()
+    }
+}
+
+/// Apa yang dibicarakan sebuah notifikasi.
+#[derive(Clone, Copy, PartialEq)]
+enum Topic {
+    Nothing,
+    Update,
+    /// Modul dengan indeks ini.
+    Module(usize),
 }
 
 struct Drag {
@@ -203,10 +264,11 @@ impl App {
             ticks: 0,
             popup: None,
             closed: None,
+            before: HWND::default(),
             waiting: None,
             next_check: Instant::now() + FIRST_CHECK,
             announced: String::new(),
-            offering: false,
+            topic: Topic::Nothing,
             tray: RECT::default(),
             frame: None,
             fullscreen: false,
@@ -245,19 +307,62 @@ impl App {
                 let title = format!("Sekilas {} tersedia", release.version);
                 platform::notify(self.main, &title, "Klik di sini untuk melihat isinya dan memperbarui.", false);
                 self.announced = release.version;
-                self.offering = true;
+                self.topic = Topic::Update;
             }
         }
     }
 
+    /// Membuka hal yang dibicarakan notifikasi terakhir.
+    fn show_topic(&mut self) {
+        match self.topic {
+            Topic::Nothing => {}
+            Topic::Update => self.show_update(),
+            Topic::Module(index) => {
+                let on_bar = self.slots[index].spot.is_some();
+                self.open_popup(if on_bar { index } else { TRAY }, index, true);
+                if let Some(popup) = &mut self.popup {
+                    popup.invited = true;
+                }
+            }
+        }
+    }
+
+    fn to_recorder(&self, job: Job) {
+        if let Some(recorder) = self.modules.iter().find_map(|m| m.clips()) {
+            recorder.send(job);
+        }
+    }
+
+    fn shortcut(&mut self, id: usize) {
+        if id == clipboard::PASTE_LAST {
+            let target = unsafe { GetForegroundWindow() }.0 as isize;
+            self.to_recorder(Job::Paste { hash: None, target });
+            return;
+        }
+        let Some(index) = self.modules.iter().position(|m| m.id() == clipboard::ID) else { return };
+        let slot = if self.slots[index].spot.is_some() { index } else { TRAY };
+        if slot == TRAY {
+            let at = cursor();
+            self.tray = RECT { left: at.x, right: at.x, top: at.y, bottom: at.y };
+        }
+        // Shortcut yang sama menutupnya lagi.
+        if self.popup.as_ref().is_some_and(|p| p.keyed) {
+            return self.close_popup();
+        }
+        self.open_popup(slot, index, true);
+        if let Some(popup) = &mut self.popup {
+            (popup.keyed, popup.invited) = (true, true);
+        }
+    }
+
     fn show_update(&mut self) {
-        self.open_panel(TRAY, Box::new(UpdatePanel::default()), true);
+        self.open_panel(TRAY, None, Box::new(UpdatePanel::default()), true);
     }
 
     fn update(&mut self) {
-        for module in &mut self.modules {
+        for (index, module) in self.modules.iter_mut().enumerate() {
             if let Some(notice) = module.tick(&self.cfg) {
-                self.offering = false;
+                self.topic = Topic::Module(index);
                 platform::notify(self.main, &notice.title, &notice.body, notice.silent);
             }
         }
@@ -291,9 +396,9 @@ impl App {
         let new_bar = self.bar.is_none_or(|old| old.hwnd != bar.hwnd || old.height != bar.height);
         let new_theme = !self.theme.matches(bar.dpi, self.light);
         if new_theme {
-            let (turn, beat) = (self.theme.turn, self.theme.beat);
+            let (turn, beat, clock) = (self.theme.turn, self.theme.beat, self.theme.clock);
             self.theme = Theme::new(bar.dpi, self.light);
-            (self.theme.turn, self.theme.beat) = (turn, beat);
+            (self.theme.turn, self.theme.beat, self.theme.clock) = (turn, beat, clock);
         }
         self.bar = Some(bar);
 
@@ -316,7 +421,9 @@ impl App {
                 slot.dirty |= new_theme || zoom != slot.zoom || levels.get(level) != slot.levels.get(level);
                 (slot.levels, slot.zoom) = (levels, zoom);
             }
-            slot.dirty |= new_bar;
+            let coat = Coat::of(&self.cfg, self.modules[index].id());
+            slot.dirty |= new_bar || coat != slot.coat;
+            slot.coat = coat;
         }
 
         let dragging = self.drag.as_ref().is_some_and(|d| d.moved);
@@ -339,13 +446,7 @@ impl App {
 
     /// Menyalakan timer animasi hanya selama ada yang bergerak dan terlihat.
     fn animate(&mut self) {
-        let pace = if self.fullscreen {
-            None
-        } else if self.spin().is_some() {
-            Some(FRAME_MS)
-        } else {
-            self.beats().then_some(BEAT_MS)
-        };
+        let pace = if self.fullscreen { None } else { self.pace() };
         if pace == self.frame.map(|f| f.1) {
             return;
         }
@@ -362,10 +463,10 @@ impl App {
         self.frame = pace.map(|pace| (Instant::now(), pace));
     }
 
-    /// Ada batang lagu yang sedang bergerak dan terlihat.
-    fn beats(&self) -> bool {
-        let shown = self.slots.iter().flat_map(Slot::elements).any(Element::moves);
-        shown || self.popup.as_ref().is_some_and(Popup::beats)
+    /// Jeda gambar yang paling rapat di antara semua yang bergerak dan terlihat.
+    fn pace(&self) -> Option<u32> {
+        let shown = self.slots.iter().filter_map(Slot::pace);
+        shown.chain(self.popup.as_ref().and_then(Popup::pace)).min()
     }
 
     /// Putaran kipas yang sedang terlihat, di taskbar atau di dalam laci.
@@ -422,13 +523,29 @@ impl App {
         let elapsed = now.duration_since(std::mem::replace(last, now)).as_secs_f32().min(0.2);
         self.theme.turn = (self.theme.turn + speed * elapsed).fract();
         self.theme.beat = (self.theme.beat + 5.0 * elapsed) % 1000.0;
+        self.theme.clock = (self.theme.clock + elapsed) % 3600.0;
         for index in 0..self.slots.len() {
-            if self.slots[index].elements().iter().any(Element::moves) {
-                self.slots[index].dirty = true;
-                self.show(index, self.slots[index].spot);
+            let slot = &mut self.slots[index];
+            // Yang pelan tidak ikut irama yang paling cepat.
+            let due = |pace| slot.moved.is_none_or(|last| now.duration_since(last).as_millis() as u32 + 10 >= pace);
+            if !slot.pace().is_some_and(due) {
+                continue;
+            }
+            slot.moved = Some(now);
+            match &mut slot.live {
+                Some(live) if !slot.dirty => {
+                    let area = live.step(&self.theme, &slot.coat);
+                    send(slot.hwnd, &live.canvas, Some(&area));
+                }
+                _ => {
+                    slot.dirty = true;
+                    self.show(index, self.slots[index].spot);
+                }
             }
         }
-        if self.popup.as_ref().is_some_and(|p| p.spin().is_some() || p.beats()) {
+        if let Some(popup) = self.popup.as_mut().filter(|p| p.pace().is_some() && !p.opening())
+            && !popup.step(&self.theme)
+        {
             self.show_popup();
         }
     }
@@ -460,34 +577,33 @@ impl App {
             let resized = slot.spot.is_none_or(|old| old.width != spot.width || old.level != spot.level);
             if slot.dirty || resized {
                 let size = (spot.width, bar.height);
-                let canvas = &mut self.canvas;
+                let moving: Vec<&Element> = slot.levels[spot.level].iter().filter(|e| e.pace().is_some()).collect();
+                let moves = matches!(moving[..], [Element::Weather { .. } | Element::Fan { .. }]);
+                let mut own = if moves { slot.live.take().map(|l| l.canvas).or_else(|| Canvas::new(8, 8)) } else { None };
+                slot.live = None;
+                self.theme.held.set(own.is_some().then(Icon::default));
+                let canvas = own.as_mut().unwrap_or(&mut self.canvas);
                 self.theme.fold = slot.fold.as_ref().map(|(old, start)| {
                     let time = (start.elapsed().as_secs_f32() / FOLD_TIME.as_secs_f32()).min(1.0);
                     // Seperti benda jatuh: pelan di awal, makin cepat ke bawah.
                     Fold { old: old.clone(), progress: time.powf(1.5) }
                 });
                 self.theme.touch.set(slot.touch.now(Instant::now()));
+                slot.coat.wear(&self.theme, canvas);
                 let hits = self.theme.paint(canvas, &slot.levels[spot.level], size, slot.zoom, slot.hover);
                 self.theme.fold = None;
                 self.theme.touch.set(None);
+                Coat::default().wear(&self.theme, canvas);
+                let held = self.theme.held.take();
                 let Some(hits) = hits else { return };
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                    ..Default::default()
-                };
-                let _ = UpdateLayeredWindow(
-                    slot.hwnd,
-                    None,
-                    None,
-                    Some(&canvas.size()),
-                    canvas.dc(),
-                    Some(&POINT::default()),
-                    COLORREF(0),
-                    Some(&blend),
-                    ULW_ALPHA,
-                );
+                if let (Some(mut canvas), Some(icon)) = (own, held) {
+                    let below = canvas.copy(icon.a);
+                    let live = slot.live.insert(Live { canvas, icon, below });
+                    live.step(&self.theme, &slot.coat);
+                    send(slot.hwnd, &live.canvas, None);
+                } else {
+                    send(slot.hwnd, &self.canvas, None);
+                }
                 #[cfg(debug_assertions)]
                 {
                     slot.paints += 1;
@@ -520,17 +636,24 @@ impl App {
     /// Membuka pop-up modul `owner` di atas modul `slot`. Keduanya berbeda untuk isi laci.
     fn open_popup(&mut self, slot: usize, owner: usize, pinned: bool) {
         match self.modules[owner].popup(&self.cfg) {
-            Some(panel) => self.open_panel(slot, panel, pinned),
+            Some(panel) => self.open_panel(slot, Some(self.modules[owner].id()), panel, pinned),
             None => self.close_popup(),
         }
     }
 
-    fn open_panel(&mut self, slot: usize, mut panel: Box<dyn Panel>, pinned: bool) {
+    fn open_panel(&mut self, slot: usize, owner: Option<&'static str>, panel: Box<dyn Panel>, pinned: bool) {
+        let front = unsafe { GetForegroundWindow() };
+        if self.popup.as_ref().is_none_or(|p| p.hwnd != front) {
+            self.before = front;
+        }
         self.close_popup();
-        panel.refresh(&self.modules, &self.cfg);
         let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         let Ok(hwnd) = create_window(POPUP_CLASS, ex, WS_POPUP, HWND::default()) else { return };
         self.popup = Popup::new(hwnd, slot, pinned, panel);
+        if let Some(popup) = &mut self.popup {
+            popup.owner = owner;
+            popup.refresh(&self.modules, &self.cfg);
+        }
         self.show_popup();
         if pinned {
             self.pin_popup();
@@ -596,6 +719,12 @@ impl App {
                 self.close_popup();
                 platform::open_settings(page);
             }
+            Response::Paste(hash) => {
+                // Selagi pop-up masih di depan. Setelah tertutup, Windows menolak permintaan ini.
+                let _ = unsafe { SetForegroundWindow(self.before) };
+                self.close_popup();
+                self.to_recorder(Job::Paste { hash: Some(hash), target: self.before.0 as isize });
+            }
             Response::Press(module, action) => {
                 let slot = self.popup.as_ref().map(|p| p.slot);
                 match self.modules[module].click(action, &self.cfg) {
@@ -640,7 +769,10 @@ impl App {
         }
         if let Some(popup) = self.popup.as_mut().filter(|p| !p.pinned) {
             if inside(popup.hwnd) || self.slots.get(popup.slot).is_some_and(|slot| inside(slot.hwnd)) {
-                popup.away = 0;
+                (popup.away, popup.invited) = (0, false);
+                return;
+            }
+            if popup.expecting() {
                 return;
             }
             popup.away += 1;
@@ -835,7 +967,7 @@ impl App {
     /// Membuka menu untuk `module` di atas modul `slot`, atau menu umum di dekat ikon tray.
     fn open_menu(&mut self, slot: usize, module: Option<usize>) {
         self.waiting = None;
-        self.open_panel(slot, Box::new(MenuPanel::new(module)), true);
+        self.open_panel(slot, None, Box::new(MenuPanel::new(module)), true);
     }
 
     fn run(&mut self, command: Command) {
@@ -1044,6 +1176,8 @@ extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                     return LRESULT(0);
                 }
                 k if k == VK_RETURN.0 => Key::Enter,
+                k if k == VK_UP.0 => Key::Up,
+                k if k == VK_DOWN.0 => Key::Down,
                 k if k == VK_LEFT.0 => Key::Left,
                 k if k == VK_RIGHT.0 => Key::Right,
                 k if k == VK_HOME.0 => Key::Home,
@@ -1051,7 +1185,10 @@ extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 k if k == VK_DELETE.0 => Key::Delete,
                 _ => return LRESULT(0),
             };
-            edit(&|popup| popup.key(key));
+            with_app(|app| {
+                let response = app.popup.as_mut().map_or(Response::Stay, |popup| popup.key(key));
+                app.respond(response);
+            });
         }
         WM_CHAR => {
             // Enter dan Esc sudah ditangani di atas. Ctrl+Enter mengirim karakter 10.
@@ -1102,6 +1239,12 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         platform::WM_WAKE => {
             with_app(App::update);
         }
+        WM_CLIPBOARDUPDATE => {
+            with_app(|app| app.to_recorder(Job::Changed));
+        }
+        WM_HOTKEY => {
+            with_app(|app| app.shortcut(wparam.0));
+        }
         platform::WM_OPENED_AGAIN => {
             platform::notify(hwnd, "Sekilas sudah berjalan", "Klik kanan modul di taskbar untuk mengaturnya.", false);
         }
@@ -1120,8 +1263,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     app.tray = RECT { left: at.x, right: at.x, top: at.y, bottom: at.y };
                     if event != NIN_BALLOONUSERCLICK {
                         app.open_menu(TRAY, None);
-                    } else if app.offering {
-                        app.show_update();
+                    } else {
+                        app.show_topic();
                     }
                 });
             }
@@ -1209,6 +1352,40 @@ pub fn run(just_installed: bool) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_moved_icon_equals_a_full_repaint() {
+        let weather = |top: &str| Element::Weather {
+            sky: modules::Sky::Rain, night: false, moves: true, top: top.into(), bottom: "Hujan".into(), action: 0,
+        };
+        let fan = |value: &str| Element::Fan {
+            label: "RPM".into(), value: value.into(), widest: "0.000", speed: 1.0, look: Default::default(), action: 0,
+        };
+        for element in [weather("27°"), weather(""), fan("3.600"), fan("")] {
+            let (elements, coat) = ([element], Coat::default());
+            let mut theme = Theme::new(144, false);
+            let full = |theme: &Theme| {
+                let mut canvas = Canvas::new(8, 8).unwrap();
+                theme.paint(&mut canvas, &elements, (160, 48), 1.0, None).unwrap();
+                canvas
+            };
+            theme.held.set(Some(Icon::default()));
+            let mut canvas = full(&theme);
+            let icon = theme.held.take().unwrap();
+            let below = canvas.copy(icon.a);
+            let mut live = Live { canvas, icon, below };
+            for step in 1..4 {
+                (theme.clock, theme.turn) = (step as f32 * 0.7, step as f32 * 0.13);
+                live.step(&theme, &coat);
+                // Latar yang sudah bisa diklik membulatkan campurannya paling banyak satu tingkat.
+                let (mut ours, mut wanted) = (live.canvas, full(&theme));
+                let apart = |(a, b): (&u32, &u32)| a.to_le_bytes().iter().zip(b.to_le_bytes()).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+                let worst = ours.pixels().iter().zip(wanted.pixels().iter()).map(apart).max().unwrap();
+                assert!(worst <= 1, "{elements:?} {step}: {worst}");
+                live.canvas = ours;
+            }
+        }
+    }
+
     /// Lama tiap langkah di thread utama: `cargo test --release tick_costs -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -1248,5 +1425,12 @@ mod tests {
             time(&format!("{id} ukur"), || theme.widths(full, 1.0));
             time(&format!("{id} gambar"), || theme.paint(&mut canvas, full, (width, 60), 1.0, None));
         }
+        let weather = all.iter().find(|m| m.id() == "weather").unwrap();
+        let mut popup = Popup::new(HWND::default(), 0, true, weather.popup(&cfg).unwrap()).unwrap();
+        time("pop-up cuaca", || popup.show(&theme, RECT::default(), RECT::default()));
+        for sky in [modules::Sky::Clear, modules::Sky::Rain, modules::Sky::Storm] {
+            time(&format!("ikon {sky:?}"), || crate::sky::draw(&mut canvas, crate::canvas::Area::new(2.0, 2.0, 35.0, 35.0), sky, false, Some(1.0)));
+        }
+        time("langit pop-up", || popup.step(&theme));
     }
 }

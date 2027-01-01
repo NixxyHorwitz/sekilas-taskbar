@@ -3,7 +3,7 @@
 use crate::canvas::{Area, Canvas, OVERSAMPLE};
 use crate::config::{Look, Shape};
 use crate::marks::SAMPLES;
-use crate::modules::{Cell, Element, NOTHING};
+use crate::modules::{Cell, Element, NOTHING, Sky};
 use crate::sky;
 use crate::cover::Cover;
 use crate::touch::{Feel, Touched};
@@ -35,8 +35,34 @@ pub struct Theme {
     pub fold: Option<Fold>,
     /// Tombol yang sedang bergerak di modul yang digambar.
     pub touch: StdCell<Option<Touched>>,
+    /// Ikon bergerak yang ditahan, untuk digambar sendiri tanpa mengulang isi modul lainnya.
+    /// `None` berarti digambar seperti biasa.
+    pub held: StdCell<Option<Icon>>,
+    /// Detik animasi cuaca.
+    pub clock: f32,
+    /// Warna tulisan dan latar pilihan pengguna untuk modul yang digambar, 0xRRGGBB.
+    pub coat: StdCell<(Option<u32>, Option<u32>)>,
     /// Ukuran modul yang sedang digambar, terhadap ukuran normalnya.
     zoom: StdCell<f32>,
+}
+
+/// Letak dan isi ikon yang bergerak. Lebarnya nol sampai modulnya digambar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Icon {
+    pub a: Area,
+    pub art: Art,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Art {
+    Sky { sky: Sky, night: bool },
+    Fan { blades: u32, rim: u32 },
+}
+
+impl Default for Icon {
+    fn default() -> Self {
+        Self { a: Area::new(0.0, 0.0, 0.0, 0.0), art: Art::Sky { sky: Sky::Unknown, night: false } }
+    }
 }
 
 /// Kartu jam lipat di tengah animasinya.
@@ -89,7 +115,7 @@ fn lamp_color(look: &Look, k: usize, lamps: usize) -> u32 {
 
 impl Theme {
     pub fn new(dpi: u32, light: bool) -> Self {
-        Self { dpi, light, fonts: RefCell::default(), dc: unsafe { CreateCompatibleDC(None) }, turn: 0.0, beat: 0.0, fold: None, touch: StdCell::default(), zoom: StdCell::new(1.0) }
+        Self { dpi, light, fonts: RefCell::default(), dc: unsafe { CreateCompatibleDC(None) }, turn: 0.0, beat: 0.0, held: StdCell::default(), clock: 0.0, coat: StdCell::default(), fold: None, touch: StdCell::default(), zoom: StdCell::new(1.0) }
     }
 
     pub fn matches(&self, dpi: u32, light: bool) -> bool {
@@ -132,7 +158,7 @@ impl Theme {
 
     /// Warna teks taskbar dengan transparansi tertentu.
     pub fn ink(&self, alpha: u32) -> u32 {
-        alpha << 24 | if self.light { 0x1A1A1A } else { 0xFFFFFF }
+        alpha << 24 | self.coat.get().0.unwrap_or(if self.light { 0x1A1A1A } else { 0xFFFFFF })
     }
 
     fn load_color(&self, look: &Look, heat: f32) -> u32 {
@@ -175,6 +201,16 @@ impl Theme {
         extent.cx as f32 / OVERSAMPLE as f32
     }
 
+    /// Membagi baris yang tidak muat di `width` menjadi dua, tanpa memotong kata.
+    fn fold_line<'t>(&self, line: &'t str, width: f32) -> Option<(&'t str, &'t str)> {
+        if self.measure(Face::Strong, 12.0, line) <= width {
+            return None;
+        }
+        let fits = |at: &usize| self.measure(Face::Strong, 11.5, &line[..*at]) <= width;
+        let at = line.match_indices(' ').map(|(at, _)| at).take_while(fits).last()?;
+        Some((&line[..at], line[at..].trim_start()))
+    }
+
     fn two_line_width(&self, top: &str, bottom: &str) -> f32 {
         self.measure(Face::Strong, 12.0, top).max(self.measure(Face::Text, 11.0, bottom)) + 1.0
     }
@@ -195,6 +231,8 @@ impl Theme {
             Element::Text { title, subtitle, max_width, .. } => {
                 self.px(2.0 * PAD) + self.two_line_width(title, subtitle).min(self.px(*max_width as f32))
             }
+            // Lebarnya tetap, supaya modul lain tidak bergeser tiap ganti baris.
+            Element::Lyric { max_width, .. } => self.px(2.0 * PAD + *max_width as f32),
             Element::Song { cover: Some(_), card: false, progress: None, .. } => self.px(COVER_SIZE + 8.0),
             Element::Song { cover, .. } => self.px(if cover.is_some() { 6.0 + COVER_SIZE + 3.0 } else { 4.0 }),
             Element::Button { .. } => self.px(26.0),
@@ -232,12 +270,32 @@ impl Theme {
         width.ceil() as i32
     }
 
+    /// Menahan ikon yang akan digambar sendiri oleh [`Self::draw_icon`].
+    fn hold(&self, a: Area, art: Art) -> bool {
+        let holds = self.held.get().is_some();
+        if holds {
+            self.held.set(Some(Icon { a, art }));
+        }
+        holds
+    }
+
+    /// Menggambar ikon bergerak pada saat ini.
+    pub fn draw_icon(&self, canvas: &mut Canvas, icon: &Icon) {
+        match icon.art {
+            Art::Sky { sky, night } => sky::draw(canvas, icon.a, sky, night, Some(self.clock)),
+            Art::Fan { blades, rim } => {
+                let radius = icon.a.w / 2.0;
+                canvas.fan((icon.a.x + radius, icon.a.y + radius), radius, self.turn, blades, rim);
+            }
+        }
+    }
+
     pub fn widths(&self, elements: &[Element], zoom: f32) -> Widths {
         self.zoomed(zoom, || {
             let mut total = Widths::default();
             for element in elements {
                 let ideal = self.element_width(element);
-                let is_text = matches!(element, Element::Text { .. });
+                let is_text = element.stretches();
                 total.ideal += ideal;
                 total.readable += if is_text { ideal.min(self.px(SHORTEST_TEXT).round() as i32) } else { ideal };
                 total.most += match element {
@@ -245,6 +303,7 @@ impl Theme {
                         let whole = self.two_line_width(title, subtitle).min(self.px(*max_width as f32 * STRETCH));
                         (whole + self.px(2.0 * PAD)).ceil() as i32
                     }
+                    Element::Lyric { max_width, .. } => self.px(*max_width as f32 * STRETCH + 2.0 * PAD).ceil() as i32,
                     _ => ideal,
                 };
             }
@@ -279,7 +338,7 @@ impl Theme {
             let mut x = row.x as i32;
             for element in elements {
                 let mut span = self.element_width(element);
-                if matches!(element, Element::Text { .. }) {
+                if element.stretches() {
                     let cut = excess.min(span);
                     excess -= cut;
                     span -= cut;
@@ -287,11 +346,16 @@ impl Theme {
                 hits.push(Hit { left: x, right: x + span, action: element.action() });
                 x += span;
             }
+            let back = self.coat.get().1;
+            if let (Some(rgb), false) = (back, elements.is_empty()) {
+                let body = Area { x: whole.x + 1.0, w: whole.w - 2.0, ..whole };
+                canvas.fill(body, self.px(7.0), 0xEB00_0000 | rgb);
+            }
             if let Some(Element::Song { cover, progress, card, .. }) = elements.first() {
-                self.draw_song(canvas, whole, cover, *progress, *card);
+                self.draw_song(canvas, whole, cover, *progress, *card, back.is_some());
             }
             // Bagian yang aksinya sama disorot sebagai satu tombol.
-            if let Some(Element::Back { tint }) = elements.first() {
+            if let (Some(Element::Back { tint }), None) = (elements.first(), back) {
                 let body = Area { x: whole.x + 1.0, w: whole.w - 2.0, ..whole };
                 let neutral = if self.light { 0xB4FFFFFF } else { 0x96101012 };
                 canvas.gradient(body, self.px(7.0), tint.unwrap_or((neutral, neutral)), (body.y, body.y + body.h));
@@ -337,6 +401,18 @@ impl Theme {
                 let inner = Area::new(a.x + self.px(PAD), a.y, a.w - self.px(2.0 * PAD), a.h);
                 self.two_lines(canvas, inner, title, subtitle);
             }
+            Element::Lyric { line, below, .. } => {
+                let inner = Area::new(a.x + self.px(PAD), a.y, a.w - self.px(2.0 * PAD), a.h);
+                match self.fold_line(line, inner.w) {
+                    Some((top, bottom)) => {
+                        let (font, height) = (self.font(Face::Strong, 11.5), self.px(16.0));
+                        for (text, y) in [(top, middle - height), (bottom, middle)] {
+                            canvas.text(font, text, Area { y, h: height, ..inner }, self.ink(0xFF), DT_END_ELLIPSIS);
+                        }
+                    }
+                    None => self.two_lines(canvas, inner, line, below),
+                }
+            }
             // Sisanya sudah digambar oleh `draw_song`, karena latarnya mencakup seluruh modul.
             Element::Song { cover, playing, card, progress, .. } => {
                 let alone = cover.is_some() && !card && progress.is_none();
@@ -362,15 +438,17 @@ impl Theme {
                 canvas.text(self.font(Face::Icon, 17.0), &glyph.to_string(), a, self.ink(0xE8), DT_CENTER);
             }
             Element::Folder { glyphs, .. } => self.draw_folder(canvas, a, glyphs),
-            Element::Weather { sky, night, top, bottom, .. } => {
+            Element::Weather { sky, night, moves, top, bottom, .. } => {
+                let time = moves.then_some(self.clock);
                 let size = self.px(28.0);
                 let icon = Area::new(a.x + self.px(PAD), middle - size / 2.0, size, size);
+                let icon = if top.is_empty() { Area { x: a.x + (a.w - size) / 2.0, ..icon } } else { icon };
+                if !self.hold(icon, Art::Sky { sky: *sky, night: *night }) {
+                    sky::draw(canvas, icon, *sky, *night, time);
+                }
                 if top.is_empty() {
-                    let icon = Area { x: a.x + (a.w - size) / 2.0, ..icon };
-                    sky::draw(canvas, icon, *sky, *night);
                     return;
                 }
-                sky::draw(canvas, icon, *sky, *night);
                 let left = icon.x + size + self.px(8.0);
                 let text = Area::new(left, a.y, a.x + a.w - left - self.px(PAD) + 1.0, a.h);
                 self.two_lines(canvas, text, top, bottom);
@@ -390,7 +468,11 @@ impl Theme {
                 let radius = self.px(if value.is_empty() { FAN_SIZE / 2.0 + 1.0 } else { FAN_SIZE / 2.0 });
                 let left = if value.is_empty() { a.x + a.w / 2.0 - radius } else { a.x + self.px(fan_pad(look)) };
                 let color = look.rgb().map_or(self.accent(), |rgb| 0xFF00_0000 | rgb);
-                canvas.fan((left + radius, middle), radius, self.turn, color, self.ink(0x40));
+                let icon = Area::new(left, middle - radius, 2.0 * radius, 2.0 * radius);
+                let (blades, rim) = (color, self.ink(0x40));
+                if !self.hold(icon, Art::Fan { blades, rim }) {
+                    canvas.fan((left + radius, middle), radius, self.turn, blades, rim);
+                }
                 self.draw_reading(canvas, a, left + 2.0 * radius + self.px(5.0), label, value, look);
             }
         }
@@ -411,9 +493,9 @@ impl Theme {
         canvas.text(self.font(Face::Icon, feel.icon(size)), &glyph.to_string(), a, self.ink(feel.alpha(rest)), DT_CENTER);
     }
 
-    fn draw_song(&self, canvas: &mut Canvas, a: Area, cover: &Option<Option<Arc<Cover>>>, progress: Option<f32>, card: bool) {
+    fn draw_song(&self, canvas: &mut Canvas, a: Area, cover: &Option<Option<Arc<Cover>>>, progress: Option<f32>, card: bool, backed: bool) {
         let radius = self.px(7.0);
-        if card {
+        if card && !backed {
             let body = Area { x: a.x + 1.0, w: a.w - 2.0, ..a };
             canvas.fill(body, radius, if self.light { 0xB4FFFFFF } else { 0x96101012 });
         }
@@ -736,6 +818,21 @@ mod tests {
             let hits = theme.paint(&mut canvas, &song(), (width, 48), 1.0, Some(1)).unwrap();
             assert_eq!(hits.iter().map(|h| (h.left, h.right)).collect::<Vec<_>>(), [(0, width - 26), (width - 26, width)]);
         }
+    }
+
+    #[test]
+    fn long_lyrics_use_both_lines() {
+        let theme = Theme::new(96, false);
+        let line = "Kau bangun untuk bertaruh, hari belum selesai";
+        assert_eq!(theme.fold_line(line, 999.0), None);
+        let (top, bottom) = theme.fold_line(line, 150.0).unwrap();
+        assert_eq!(format!("{top} {bottom}"), line);
+        assert!(theme.measure(Face::Strong, 11.5, top) <= 150.0);
+        // Satu kata yang terlalu panjang dipotong elipsis seperti biasa.
+        assert_eq!(theme.fold_line("Supercalifragilistic", 40.0), None);
+        // Lebarnya tidak ikut panjang barisnya.
+        let width = |line: &str| theme.widths(&[Element::Lyric { line: line.into(), below: String::new(), max_width: 220, action: 0 }], 1.0);
+        assert_eq!(width("a"), width(line));
     }
 
     #[test]

@@ -2,9 +2,11 @@
 
 use super::{Clicked, Detail, Element, Mark, MenuEntry, Module, Notice, Style};
 use crate::config::Config;
+use crate::platform;
 use crate::popup::Panel;
 use crate::popup::todo::TodoPanel;
-use crate::store::Notebook;
+use crate::store::{Notebook, Task, now};
+use crate::when;
 use std::time::SystemTime;
 
 const SHOW_NEXT: u32 = 0;
@@ -24,6 +26,26 @@ const STYLES: &[Style] = &[
     ("angka", "Angka besar"),
 ];
 
+/// Pengingat yang telat lebih dari ini, dalam menit, disebut terlewat.
+const LATE: i64 = 5;
+
+/// Isi notifikasi untuk semua tugas yang waktunya tiba bersamaan.
+fn reminder(tasks: &[Task], now: i64) -> Option<Notice> {
+    let (title, body) = match tasks {
+        [] => return None,
+        [task] => {
+            let due = task.due().unwrap_or(now);
+            let body = if now - due > LATE { format!("Terlewat: {}", when::label(due, now)) } else { "Sudah waktunya. Klik untuk membuka daftar.".into() };
+            (task.text.clone(), body)
+        }
+        many => {
+            let names: Vec<_> = many.iter().map(|t| t.text.as_str()).collect();
+            (format!("{} tugas sudah waktunya", many.len()), names.join("\n"))
+        }
+    };
+    Some(Notice { title, body, silent: false })
+}
+
 #[derive(Default)]
 pub struct Todo {
     book: Notebook,
@@ -42,13 +64,15 @@ impl Module for Todo {
     fn view(&self, cfg: &Config, detail: Detail) -> Vec<Element> {
         let (all, open) = (self.book.tasks.len(), self.book.open_tasks());
         let done = all - open;
-        let next = self.book.tasks.first().filter(|t| !t.done && cfg.todo.show_next);
+        let now = now();
+        let first = self.book.next(now);
+        let next = first.map(|i| &self.book.tasks[i]).filter(|_| cfg.todo.show_next);
         let count = if open > 0 { format!("{open} tugas") } else { "To-do".into() };
         let title = next.map_or(count.clone(), |t| t.text.trim().to_string());
         let progress = match (all, open) {
             (0, _) => "Tambah tugas".into(),
             (_, 0) => "Semua beres".into(),
-            _ => format!("{done} dari {all} selesai"),
+            _ => next.and_then(|t| t.due_label(now)).unwrap_or_else(|| format!("{done} dari {all} selesai")),
         };
         let share = if all > 0 { done as f32 / all as f32 } else { 0.0 };
 
@@ -82,7 +106,8 @@ impl Module for Todo {
             ("titik", Detail::Compact) => vec![dots(), info(&format!("{done}/{all}"), "")],
             ("titik", Detail::Mini) => vec![dots()],
             ("daftar", Detail::Full) => {
-                let second = self.book.tasks.get(1).filter(|t| !t.done && next.is_some());
+                let mut others = self.book.tasks.iter().enumerate().filter(|(i, t)| !t.done && Some(*i) != first);
+                let second = others.next().map(|(_, t)| t).filter(|_| next.is_some());
                 vec![Element::Icon { glyph: GLYPH, action: OPEN }, text(&title, second.map_or(&progress, |t| &t.text), 190)]
             }
             ("daftar", Detail::Compact) => vec![text(&title, &progress, 90)],
@@ -105,7 +130,7 @@ impl Module for Todo {
         self.book.open_tasks() == 0
     }
 
-    fn tick(&mut self, _cfg: &Config) -> Option<Notice> {
+    fn tick(&mut self, cfg: &Config) -> Option<Notice> {
         let stamp = Notebook::modified();
         if stamp != self.stamp {
             self.stamp = stamp;
@@ -113,7 +138,23 @@ impl Module for Todo {
                 self.book = book;
             }
         }
-        None
+        let now = now();
+        // Jendela pengaturan hanya menampilkan pratinjau; yang mengingatkan adalah widget.
+        if platform::is_settings() || !cfg.shows(self.id()) || self.book.next_reminder().is_none_or(|due| due > now) {
+            return None;
+        }
+        // Dibaca ulang supaya perubahan dari jendela lain tidak tertimpa.
+        #[cfg(not(test))]
+        {
+            self.book = Notebook::load().ok()?;
+        }
+        let due = self.book.ring(now);
+        #[cfg(not(test))]
+        {
+            self.book.save();
+            self.stamp = Notebook::modified();
+        }
+        reminder(&due, now)
     }
 
     fn click(&mut self, action: u32, _cfg: &Config) -> Clicked {
@@ -124,15 +165,16 @@ impl Module for Todo {
         #[cfg(not(test))]
         {
             let Ok(book) = Notebook::load() else { return Clicked::OpenPopup };
-            let same = book.tasks.first() == self.book.tasks.first();
+            let shown = |book: &Notebook| book.next(now()).map(|i| book.tasks[i].clone());
+            let same = shown(&book) == shown(&self.book);
             self.book = book;
-            // Urutannya baru saja berubah, jadi yang diklik bukan lagi tugas pertama.
+            // Isinya baru saja berubah, jadi yang diklik bukan lagi tugas yang tampil.
             if !same {
                 return Clicked::Done;
             }
         }
-        if self.book.open_tasks() > 0 {
-            self.book.toggle_task(0);
+        if let Some(shown) = self.book.next(now()) {
+            self.book.toggle_task(shown, now());
             #[cfg(not(test))]
             {
                 self.book.save();
@@ -168,6 +210,18 @@ impl Module for Todo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reminders_name_the_task_and_say_when_late() {
+        let now = when::parse_stamp("2027-01-02 09:00").unwrap();
+        let task = |text: &str, due: &str| Task { text: text.into(), due: due.into(), ..Task::default() };
+        let text = |tasks: &[Task]| reminder(tasks, now).map(|n| (n.title, n.body));
+        assert_eq!(text(&[]), None);
+        assert!(text(&[task("rapat", "2027-01-02 09:00")]).unwrap().1.starts_with("Sudah waktunya"));
+        assert_eq!(text(&[task("rapat", "2027-01-01 09:00")]), Some(("rapat".into(), "Terlewat: Kemarin 09:00".into())));
+        let two = [task("a", "2027-01-02 09:00"), task("b", "2027-01-02 09:00")];
+        assert_eq!(text(&two), Some(("2 tugas sudah waktunya".into(), "a\nb".into())));
+    }
 
     #[test]
     fn the_circle_finishes_the_task_on_show() {

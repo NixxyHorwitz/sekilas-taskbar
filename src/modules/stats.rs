@@ -111,7 +111,9 @@ impl Sampler {
 
     fn configure(&self, cfg: &Config) {
         self.refresh_ms.store(cfg.refresh_ms, Relaxed);
-        let wanted = SOURCES.iter().zip(0..).map(|(id, bit)| u32::from(cfg.shows(id)) << bit).sum();
+        // Penjaga laptop ikut membaca prosesor, dan suhu GPU kalau GPU-nya memang sudah dibaca.
+        let guarded = |id: &str| cfg.shows("guard") && (id == "cpu" || id == "gpu_temp" && cfg.shows("gpu"));
+        let wanted = SOURCES.iter().zip(0..).map(|(id, bit)| u32::from(cfg.shows(id) || guarded(id)) << bit).sum();
         self.wanted.store(wanted, Relaxed);
         let mut drive = self.drive.lock().unwrap();
         if *drive != cfg.disk.drive {
@@ -180,7 +182,11 @@ impl Sampler {
             } else if probe.take().is_some() {
                 *self.details.lock().unwrap() = None;
             }
-            platform::wake();
+            // Di luar pop-up, angkanya cukup diambil denyut berikutnya, jadi taskbar tidak dibangunkan
+            // dua kali untuk hal yang sama.
+            if watched {
+                platform::wake();
+            }
             std::thread::park_timeout(pause);
         }
     }
@@ -244,6 +250,11 @@ fn disk_percent(drive: &str) -> Option<f32> {
     let root = HSTRING::from(format!("{drive}:\\"));
     unsafe { GetDiskFreeSpaceExW(&root, None, Some(&mut total), Some(&mut free)) }.ok()?;
     (total > 0).then(|| ((total - free) as f64 / total as f64 * 100.0) as f32)
+}
+
+/// Semua drive tetap dan persentase terpakainya.
+pub fn drives_in_use() -> Vec<(String, f32)> {
+    drives().into_iter().filter_map(|d| disk_percent(&d).map(|used| (d, used))).collect()
 }
 
 /// `None` berarti komputer ini tidak punya baterai.
@@ -422,7 +433,7 @@ fn value(kind: Kind, snapshot: &Snapshot, cfg: &Config) -> Option<f32> {
 }
 
 #[derive(Default)]
-struct Alert {
+pub struct Alert {
     since: Option<Instant>,
     sent: bool,
 }
@@ -430,13 +441,23 @@ struct Alert {
 impl Alert {
     /// `excess` adalah seberapa jauh nilai melewati batas; negatif berarti masih aman.
     fn update(&mut self, excess: f32, now: Instant) -> bool {
+        self.lasting(excess, ALERT_AFTER, now)
+    }
+
+    /// Sudah berapa lama batasnya terlewati tanpa putus.
+    pub fn lasted(&self, now: Instant) -> Option<Duration> {
+        self.since.map(|since| now.duration_since(since))
+    }
+
+    /// Seperti `update`, dengan lama tunggu sendiri.
+    pub fn lasting(&mut self, excess: f32, after: Duration, now: Instant) -> bool {
         if excess < 0.0 {
             self.since = None;
             self.sent &= excess > -ALERT_REARM;
             return false;
         }
         let since = *self.since.get_or_insert(now);
-        let due = !self.sent && now.duration_since(since) >= ALERT_AFTER;
+        let due = !self.sent && now.duration_since(since) >= after;
         self.sent |= due;
         due
     }

@@ -1,7 +1,10 @@
 //! Kotak ketik satu baris.
 
-use super::Key;
+use super::{Key, Painter};
+use crate::canvas::Area;
 use crate::platform;
+use crate::render::Face;
+use windows::Win32::Graphics::Gdi::DT_LEFT;
 
 const LIMIT: usize = 500;
 
@@ -76,7 +79,7 @@ impl Input {
             Key::Right => self.caret = if self.all { self.text.len() } else { self.next() },
             Key::Home => self.caret = 0,
             Key::End => self.caret = self.text.len(),
-            Key::Enter => return,
+            Key::Enter | Key::Up | Key::Down => return,
         }
         self.all = false;
     }
@@ -88,6 +91,27 @@ impl Input {
             from += self.text[from..].chars().next().map_or(1, char::len_utf8);
         }
         (&self.text[from..], measure(&self.text[from..self.caret]))
+    }
+
+    /// Menggambar teks, pilihan, dan kursornya di dalam `a`.
+    pub fn paint(&self, p: &mut Painter, a: Area, size: f32, hint: &str, caret_on: bool) {
+        let (theme, accent) = (p.theme, p.accent());
+        let measure = |s: &str| theme.measure(Face::Text, size, s);
+        let (visible, caret) = self.visible(a.w, measure);
+        let middle = a.y + a.h / 2.0;
+        if self.text.is_empty() {
+            p.text((Face::Text, size), hint, a, theme.ink(0x68), DT_LEFT);
+        } else {
+            if self.all {
+                let mark = Area::new(a.x, middle - p.px(8.5), measure(visible).min(a.w), p.px(17.0));
+                p.canvas.fill(mark, p.px(2.0), accent & 0x60FF_FFFF);
+            }
+            p.canvas.text(theme.font(Face::Text, size), visible, a, theme.ink(0xFF), DT_LEFT);
+        }
+        if caret_on {
+            let line = Area::new((a.x + caret).round(), (middle - p.px(7.5)).round(), p.px(1.5).round().max(1.0), p.px(15.0));
+            p.canvas.fill(line, 0.0, accent);
+        }
     }
 }
 

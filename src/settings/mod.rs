@@ -87,9 +87,9 @@ fn about(id: &str) -> &'static str {
         "stopwatch" => "Penghitung waktu dengan jeda dan ulang",
         "prayer" => "Waktu salat berikutnya, dihitung di komputer ini",
         "actions" => "Tangkap layar, kunci laptop, dan pintasan milikmu",
-        "weather" => "Suhu, kondisi, dan prakiraan enam hari",
-        "media" => "Lagu yang sedang diputar, cover, dan kontrolnya",
-        "todo" => "Daftar tugas dan catatan yang terbuka di atas taskbar",
+        "weather" => "Suhu, prakiraan enam hari, dan kapan hujan turun",
+        "media" => "Lagu yang sedang diputar, lirik berjalan, dan kontrolnya",
+        "todo" => "Daftar tugas dengan pengingat, dan catatan",
         "pomodoro" => "Timer fokus dan istirahat",
         "cpu" => "Pemakaian prosesor",
         "ram" => "Pemakaian memori",
@@ -101,6 +101,10 @@ fn about(id: &str) -> &'static str {
         "battery" => "Sisa baterai dan status pengisian",
         "clock" => "Jam di kota lain",
         "countdown" => "Sisa hari menuju tanggal penting",
+        "guard" => "Memberi tahu kenapa laptop berat, dan membantu membereskannya",
+        "privacy" => "Tanda saat mikrofon atau kamera dipakai, dan oleh siapa",
+        "clipboard" => "Semua yang disalin, termasuk gambar, tersimpan dan bisa ditempel lagi",
+        "quake" => "Gempa terbaru dari BMKG dan jaraknya dari kotamu",
         _ => "",
     }
 }
@@ -236,11 +240,7 @@ impl App {
     }
 
     fn sample_with(&self, cfg: &Config, index: usize, detail: Detail) -> Vec<Element> {
-        let elements = modules::view(&self.modules, index, cfg, detail);
-        if elements.is_empty() && self.modules[index].id() == "media" {
-            return modules::media::show(modules::media::example(), cfg, detail);
-        }
-        elements
+        modules::sample(&self.modules, index, cfg, detail)
     }
 
     /// Laci tambahan baru ditampilkan setelah dipakai.

@@ -3,9 +3,16 @@
 use std::ffi::c_void;
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Networking::WinHttp::*;
-use windows::core::{Error, HSTRING, PCWSTR, Result, w};
+use windows::core::{Error, HRESULT, HSTRING, PCWSTR, Result, w};
 
 const MAX_BODY: usize = 256 * 1024;
+/// Kode galat Windows untuk jawaban HTTP; 16 bit terakhirnya adalah statusnya.
+const STATUS: i32 = 0x8019_0000_u32 as i32;
+
+/// Servernya menjawab, tapi yang dicari tidak ada.
+pub fn is_missing(error: &Error) -> bool {
+    error.code().0 == STATUS | 404
+}
 
 struct Handle(*mut c_void);
 
@@ -30,7 +37,8 @@ pub fn get(host: &str, path: &str) -> Result<Vec<u8>> {
 pub fn download(host: &str, path: &str, limit: usize, mut progress: impl FnMut(u32)) -> Result<Vec<u8>> {
     unsafe {
         let session = Handle::new(WinHttpOpen(
-            w!("sekilas"),
+            // OpenStreetMap menolak aplikasi yang tidak menyebut versinya.
+            &HSTRING::from(concat!("Sekilas/", env!("CARGO_PKG_VERSION"))),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -62,7 +70,7 @@ pub fn download(host: &str, path: &str, limit: usize, mut progress: impl FnMut(u
             std::ptr::null_mut(),
         )?;
         if status != 200 {
-            return Err(Error::new(E_FAIL, format!("HTTP {status}")));
+            return Err(Error::new(HRESULT(STATUS | status as i32), format!("HTTP {status}")));
         }
 
         // Tidak semua server menyebutkan ukurannya.

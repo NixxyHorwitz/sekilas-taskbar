@@ -4,6 +4,7 @@ use super::{Painter, Panel, Response};
 use crate::canvas::Area;
 use crate::config::Config;
 use crate::modules::{self, Detail, Element, Module};
+use crate::paint::Coat;
 use crate::render::{Face, Theme};
 use crate::touch::Touched;
 use windows::Win32::Graphics::Gdi::{DT_CENTER, DT_LEFT};
@@ -23,6 +24,7 @@ const TILE_STEP: u32 = 10_000;
 struct Tile {
     module: usize,
     elements: Vec<Element>,
+    coat: Coat,
 }
 
 pub struct DrawerPanel {
@@ -100,14 +102,18 @@ impl Panel for DrawerPanel {
             p.hits.push((a, k * TILE_STEP + TILE_STEP - 1));
             let widths = theme.widths(&tile.elements, 1.0);
             let room = a.w - p.px(2.0 * INSET);
-            let stretches = tile.elements.iter().any(|e| matches!(e, Element::Text { .. }));
+            let stretches = tile.elements.iter().any(Element::stretches);
             let inner = if stretches { room } else { room.min(widths.ideal as f32) };
             let inside = Area { x: a.x + (a.w - inner) / 2.0, w: inner, ..a };
             let hover = p.hover.and_then(|h| (h / TILE_STEP == k).then_some(h % TILE_STEP));
             let touched = p.touched.filter(|t| t.action / TILE_STEP == k);
             theme.touch.set(touched.map(|t| Touched { action: t.action % TILE_STEP, ..t }));
+            let own = std::mem::take(&mut p.canvas.dyes);
+            tile.coat.wear(theme, p.canvas);
             let hits = theme.draw_row(p.canvas, &tile.elements, inside, 1.0, hover);
             theme.touch.set(None);
+            Coat::default().wear(theme, p.canvas);
+            p.canvas.dyes = own;
             for hit in hits {
                 if Element::is_key(&tile.elements, hit.action) {
                     p.keys.push(k * TILE_STEP + hit.action);
@@ -145,17 +151,17 @@ impl Panel for DrawerPanel {
                     _ => {}
                 }
             }
-            Tile { module, elements }
+            Tile { module, elements, coat: Coat::of(cfg, modules[module].id()) }
         });
         let tiles: Vec<_> = shown.filter(|t| !t.elements.is_empty()).collect();
         let same = tiles.len() == self.tiles.len()
-            && tiles.iter().zip(&self.tiles).all(|(a, b)| a.module == b.module && a.elements == b.elements);
+            && tiles.iter().zip(&self.tiles).all(|(a, b)| a.module == b.module && a.elements == b.elements && a.coat == b.coat);
         self.tiles = tiles;
         !same
     }
 
-    fn beats(&self) -> bool {
-        self.tiles.iter().flat_map(|t| &t.elements).any(|e| e.moves() && e.spin().is_none())
+    fn pace(&self) -> Option<u32> {
+        self.tiles.iter().flat_map(|t| &t.elements).filter_map(Element::pace).min()
     }
 
     fn spin(&self) -> Option<f32> {

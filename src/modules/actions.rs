@@ -28,6 +28,11 @@ const MORE: u32 = 900;
 
 const STYLES: &[Style] = &[("ikon", "Ikon"), ("lencana", "Lencana warna"), ("kartu", "Kartu"), ("folder", "Satu tombol")];
 
+/// Kunci, nama, dan warna bawaan semua lencana.
+pub fn colors() -> [(&'static str, &'static str, u32); ACTIONS.len() + 1] {
+    std::array::from_fn(|k| ACTIONS.get(k).map_or(("tautan", "Pintasan sendiri", LINK.1), |a| (a.0, a.1, a.3)))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shortcut {
     pub name: String,

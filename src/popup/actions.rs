@@ -45,7 +45,7 @@ impl Panel for ActionsPanel {
             }
             let badge = Area::circle(a.x + a.w / 2.0, a.y + p.px(26.0), p.px(16.0));
             p.canvas.fill(badge, p.px(9.0), 0xFF00_0000 | shortcut.color);
-            p.icon(shortcut.glyph, 15.0, badge, 0xFFFFFFFF);
+            p.icon(shortcut.glyph, 15.0, badge, p.canvas.on(0xFF00_0000 | shortcut.color));
             let name = Area { x: a.x + p.px(3.0), w: a.w - p.px(6.0), y: a.y + p.px(47.0), h: p.px(16.0) };
             p.text((Face::Text, 10.5), &shortcut.name, name, theme.ink(0xD0), DT_CENTER);
         }

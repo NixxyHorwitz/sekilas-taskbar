@@ -7,6 +7,7 @@ use crate::config::{Config, Position, Side};
 use crate::layout::{Space, Spot};
 use crate::lineup::Lineup;
 use crate::modules::{self, Element};
+use crate::paint::Coat;
 use crate::render::Widths;
 use std::time::{Duration, Instant};
 use eframe::egui::{self, Align2, Color32, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -156,7 +157,7 @@ impl App {
             let Some(spot) = *spot else { continue };
             let key = format!("map-{}", self.modules[index].id());
             let look = (bar.dpi, self.cfg.display(self.modules[index].id()).scale());
-            let Some((texture, pixels)) = self.previews.widget(ui.ctx(), &key, &views[index][spot.level], look, Some(spot.width)) else { continue };
+            let Some((texture, pixels)) = self.previews.widget(ui.ctx(), &key, &views[index][spot.level], &Coat::of(&self.cfg, self.modules[index].id()), look, Some(spot.width)) else { continue };
             let strip = strips.iter().find(|s| s.side == spot.side).unwrap();
             let size = pixels * scale;
             let home = Rect::from_min_size(

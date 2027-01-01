@@ -1,5 +1,6 @@
 //! Konfigurasi pengguna, disimpan sebagai `config.toml` di sebelah file exe.
 
+use crate::paint;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,10 @@ pub struct Config {
     pub countdown: CountdownConfig,
     pub prayer: PrayerConfig,
     pub actions: ActionsConfig,
+    pub guard: GuardConfig,
+    pub privacy: PrivacyConfig,
+    pub quake: QuakeConfig,
+    pub clipboard: ClipboardConfig,
     /// Jarak antar modul, dalam piksel pada skala 100%.
     pub gap: i32,
     /// Modul dirapatkan, dipindah sisi, dan dilebarkan sendiri sesuai ruang yang ada.
@@ -45,6 +50,8 @@ pub struct Config {
     pub styles: BTreeMap<String, String>,
     /// Gaya indikator per modul statistik.
     pub looks: BTreeMap<String, Look>,
+    /// Warna pilihan pengguna, "#RRGGBB", per modul lalu per kunci dari `paint::roles`.
+    pub colors: BTreeMap<String, BTreeMap<String, String>>,
     /// Seberapa rinci dan seberapa besar tiap modul digambar.
     pub displays: BTreeMap<String, Display>,
 }
@@ -244,9 +251,13 @@ pub struct MediaConfig {
     pub card: bool,
     /// Detail lagu terbuka cukup dengan mengarahkan mouse ke cover.
     pub open_on_hover: bool,
+    /// Lirik berjalan. Judul dan penyanyi dikirim ke LRCLIB, jadi mati sampai diminta.
+    pub lyrics: bool,
+    /// Mencari lirik juga untuk yang diputar di browser.
+    pub lyrics_browser: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WeatherConfig {
     /// Nama kota. Selama kosong, tidak ada data yang diminta ke internet.
@@ -255,6 +266,86 @@ pub struct WeatherConfig {
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
     pub fahrenheit: bool,
+    /// Notifikasi sebelum hujan turun.
+    pub rain_alert: bool,
+    /// Ikon di taskbar bergerak sesuai cuacanya.
+    pub animate: bool,
+    /// Langit di pop-up bergerak.
+    pub animate_popup: bool,
+}
+
+impl Default for WeatherConfig {
+    fn default() -> Self {
+        Self { city: String::new(), latitude: None, longitude: None, fahrenheit: false, rain_alert: true, animate: true, animate_popup: true }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuardConfig {
+    pub notify: bool,
+    /// Modulnya baru muncul kalau ada masalah.
+    pub hide_calm: bool,
+    /// Batas dalam persen.
+    pub ram: u32,
+    pub cpu: u32,
+    pub disk: u32,
+    /// Batas suhu GPU dalam derajat Celsius.
+    pub temperature: u32,
+}
+
+impl Default for GuardConfig {
+    fn default() -> Self {
+        Self { notify: true, hide_calm: false, ram: 90, cpu: 90, disk: 95, temperature: 88 }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrivacyConfig {
+    /// Tampil juga selama mikrofon dan kamera tidak dipakai.
+    pub always: bool,
+    pub notify: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuakeConfig {
+    /// Notifikasi untuk gempa yang dekat atau dilaporkan terasa di kota pengguna.
+    pub notify: bool,
+    /// Jarak yang dianggap dekat, dalam kilometer.
+    pub radius: u32,
+    /// Modulnya hanya tampil kalau gempanya dekat.
+    pub near_only: bool,
+}
+
+impl Default for QuakeConfig {
+    fn default() -> Self {
+        Self { notify: true, radius: 300, near_only: false }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipboardConfig {
+    pub record: bool,
+    /// Tetap merekam walaupun tombolnya tidak ada di taskbar.
+    pub background: bool,
+    /// Salinan dihapus setelah sekian hari, kecuali yang disematkan.
+    pub days: u32,
+    /// Tampilkan isi salinan terakhir di taskbar.
+    pub show_last: bool,
+    /// Menempel salinan terakhir. Kosong berarti tidak dipakai.
+    pub paste_shortcut: String,
+    /// Membuka riwayatnya.
+    pub open_shortcut: String,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        let (paste_shortcut, open_shortcut) = ("Ctrl+Alt+V".into(), "Ctrl+Alt+C".into());
+        Self { record: true, background: false, days: 30, show_last: false, paste_shortcut, open_shortcut }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -392,6 +483,10 @@ impl Default for Config {
             countdown: CountdownConfig::default(),
             prayer: PrayerConfig::default(),
             actions: ActionsConfig::default(),
+            guard: GuardConfig::default(),
+            privacy: PrivacyConfig::default(),
+            quake: QuakeConfig::default(),
+            clipboard: ClipboardConfig::default(),
             gap: 4,
             auto_fit: true,
             drawer: DrawerConfig::default(),
@@ -403,6 +498,7 @@ impl Default for Config {
             positions: Self::default_positions(),
             styles: BTreeMap::new(),
             looks: BTreeMap::new(),
+            colors: BTreeMap::new(),
             displays: BTreeMap::new(),
         }
     }
@@ -452,7 +548,7 @@ impl Default for ClockConfig {
 
 impl Default for MediaConfig {
     fn default() -> Self {
-        Self { max_width: 150, cover: true, progress: true, card: true, open_on_hover: true }
+        Self { max_width: 150, cover: true, progress: true, card: true, open_on_hover: true, lyrics: false, lyrics_browser: false }
     }
 }
 
@@ -460,6 +556,12 @@ impl Config {
     /// Cuaca menempati tempat yang sama dengan cuaca bawaan Windows; sisanya di dekat tray.
     pub fn default_positions() -> BTreeMap<String, Position> {
         BTreeMap::from([("weather".into(), Position { side: Side::Left, offset: 8, attached: None })])
+    }
+
+    /// Warna pilihan pengguna. Yang berlaku untuk semua modul kalah dari pilihan modulnya sendiri.
+    pub fn color(&self, id: &str, key: &str) -> Option<u32> {
+        let find = |id: &str| parse_color(self.colors.get(id)?.get(key)?);
+        find(id).or_else(|| find(paint::EVERY))
     }
 
     pub fn path() -> PathBuf {
@@ -508,6 +610,11 @@ impl Config {
         }
         for display in cfg.displays.values_mut() {
             display.zoom = display.zoom.clamp(*ZOOM.start(), *ZOOM.end());
+        }
+        cfg.clipboard.days = cfg.clipboard.days.clamp(1, 365);
+        cfg.quake.radius = cfg.quake.radius.clamp(50, 1000);
+        for limit in [&mut cfg.guard.ram, &mut cfg.guard.cpu, &mut cfg.guard.disk, &mut cfg.guard.temperature] {
+            *limit = (*limit).clamp(50, 99);
         }
         cfg.prayer.adjust = cfg.prayer.adjust.clamp(-30, 30);
         // Tiap modul hanya boleh berada di satu tempat.

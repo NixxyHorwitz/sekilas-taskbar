@@ -6,9 +6,11 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -32,6 +34,12 @@ pub fn animations() -> bool {
     on.as_bool()
 }
 
+/// Penghemat baterai sedang menyala, jadi gerakan yang hanya hiasan dihentikan.
+pub fn saves_power() -> bool {
+    let mut status = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut status) }.is_ok() && status.SystemStatusFlag == 1
+}
+
 /// Pesan yang dikirim ikon tray ke window utama.
 pub const WM_TRAY: u32 = WM_APP + 1;
 /// Dikirim thread latar saat ada data baru untuk ditampilkan.
@@ -50,8 +58,18 @@ pub fn set_wake_hook(hook: impl Fn() + Send + Sync + 'static) {
     let _ = WAKE_HOOK.set(Box::new(hook));
 }
 
+/// Yang berjalan adalah jendela pengaturan, bukan widget.
+pub fn is_settings() -> bool {
+    WAKE_HOOK.get().is_some()
+}
+
 pub fn set_main_window(hwnd: HWND) {
     MAIN_WINDOW.store(hwnd.0 as isize, Relaxed);
+}
+
+/// Window utama widget. Tidak ada di jendela pengaturan dan saat diuji.
+pub fn main_window() -> Option<HWND> {
+    Some(HWND(MAIN_WINDOW.load(Relaxed) as *mut _)).filter(|hwnd| !hwnd.is_invalid())
 }
 
 /// Meminta thread UI menyegarkan tampilan. Aman dipanggil dari thread mana pun.
@@ -59,8 +77,7 @@ pub fn wake() {
     if let Some(hook) = WAKE_HOOK.get() {
         hook();
     }
-    let main = HWND(MAIN_WINDOW.load(Relaxed) as *mut _);
-    if !main.is_invalid() {
+    if let Some(main) = main_window() {
         let _ = unsafe { PostMessageW(main, WM_WAKE, WPARAM(0), LPARAM(0)) };
     }
 }
@@ -117,6 +134,66 @@ pub fn set_autostart(exe: Option<&Path>) {
         } else {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
         }
+    }
+}
+
+/// Nomor dan nama semua proses, huruf kecil tanpa ".exe".
+fn processes() -> Vec<(u32, String)> {
+    let mut found = Vec::new();
+    unsafe {
+        let Ok(list) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return found };
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(list, &mut entry).is_ok();
+        while more {
+            let name = fixed_text(&entry.szExeFile).to_lowercase();
+            found.push((entry.th32ProcessID, name.strip_suffix(".exe").unwrap_or(&name).into()));
+            more = Process32NextW(list, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(list);
+    }
+    found
+}
+
+pub fn running_apps() -> Vec<String> {
+    processes().into_iter().map(|(_, name)| name).collect()
+}
+
+/// Jendela aplikasi yang terlihat, beserta nama prosesnya. Bagian Windows dan Sekilas sendiri
+/// tidak ikut, karena tidak boleh ditutup dari sini.
+fn app_windows() -> Vec<(HWND, String)> {
+    const KEPT: [&str; 8] = [
+        "explorer", "sekilas", "applicationframehost", "textinputhost", "shellexperiencehost", "startmenuexperiencehost", "searchhost",
+        "lockapp",
+    ];
+    unsafe extern "system" fn collect(hwnd: HWND, found: LPARAM) -> BOOL {
+        unsafe {
+            let titled = GetWindowTextLengthW(hwnd) > 0;
+            let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid());
+            if IsWindowVisible(hwnd).as_bool() && titled && !owned {
+                let mut process = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut process));
+                (*(found.0 as *mut Vec<(HWND, u32)>)).push((hwnd, process));
+            }
+        }
+        true.into()
+    }
+    let mut found: Vec<(HWND, u32)> = Vec::new();
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&raw mut found as isize)) };
+    let names = processes();
+    let named = found.into_iter().filter_map(|(hwnd, id)| Some((hwnd, names.iter().find(|n| n.0 == id)?.1.clone())));
+    named.filter(|(_, name)| !KEPT.contains(&name.as_str())).collect()
+}
+
+/// Nama proses yang punya jendela untuk ditutup, huruf kecil.
+pub fn open_apps() -> Vec<String> {
+    app_windows().into_iter().map(|(_, name)| name).collect()
+}
+
+/// Meminta semua jendela aplikasi ini tutup, seperti menekan tombol X. Tidak pernah memaksa.
+pub fn close_app(name: &str) {
+    let name = name.to_lowercase();
+    for (hwnd, _) in app_windows().into_iter().filter(|(_, app)| *app == name) {
+        let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
 }
 

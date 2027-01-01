@@ -6,14 +6,16 @@ use super::style::{
     slider, strong, switch, text,
 };
 use super::{App, Page, about};
+use crate::clips::shortcut;
 use crate::config::{
-    Chime, Config, DRAWER, Display, FanSource, Link, Look, Mode, STATS, SYSTEM, Shape, Side, WeatherConfig, ZOOM, accepts, is_drawer, is_stat,
+    Chime, Config, DRAWER, Display, FanSource, Link, Look, Mode, STATS, SYSTEM, Shape, Side, WeatherConfig, ZOOM, accepts, is_drawer, is_stat, parse_color,
 };
-use crate::modules::weather::{Place, search};
+use crate::modules::weather::{Place, look_up, search};
 use crate::modules::{Detail, Element, actions, clock, countdown, glyph, prayer, stats};
 use crate::modules;
+use crate::paint::{self, Coat, Role};
 use crate::sound::{self, Event};
-use crate::store::{Task, date_text, long_date, parse_date, today, weekday};
+use crate::store::{Task, date_text, long_date, now, parse_date, today, weekday};
 use crate::popup::menu::MODES;
 use crate::{install, platform, update};
 use eframe::egui::{self, Align, Align2, Color32, ComboBox, Layout, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, pos2, vec2};
@@ -41,7 +43,7 @@ impl Search {
         }
         let (sender, receiver) = channel();
         std::thread::spawn(move || {
-            let _ = sender.send(search(&name, 6));
+            let _ = sender.send(if first { search(&name, 1) } else { look_up(&name) });
             platform::wake();
         });
         (self.waiting, self.first, self.message) = (Some(receiver), first, "Mencari…");
@@ -54,7 +56,7 @@ impl Search {
         self.waiting = None;
         match answer {
             Err(()) => self.message = "Tidak bisa terhubung ke internet.",
-            Ok(places) if places.is_empty() => self.message = "Kota tidak ditemukan. Coba ejaan lain.",
+            Ok(places) if places.is_empty() => self.message = "Tidak ditemukan. Coba ejaan lain, atau tempel koordinatnya dari Google Maps.",
             Ok(mut places) => {
                 self.message = "";
                 if self.first {
@@ -66,6 +68,13 @@ impl Search {
         None
     }
 }
+
+/// Warna siap pakai untuk bagian-bagian modul.
+const PAINTS: [(&str, &str); 9] = {
+    let mut all = stats::COLORS;
+    all[0].1 = "Otomatis (warna bawaan)";
+    all
+};
 
 /// Gaya siap pakai untuk semua indikator.
 fn presets() -> [(&'static str, Look); 9] {
@@ -113,12 +122,33 @@ fn choose(ui: &mut Ui, id: &str, current: &str, options: &[String]) -> Option<us
     picked
 }
 
+/// Memilih tombol yang ditahan dan tombol terakhirnya.
+fn shortcut_row(ui: &mut Ui, id: &str, value: &mut String) {
+    ui.push_id(id, |ui| {
+        const NONE: &str = "Tidak ada";
+        let (hold, key) = shortcut::split(value).unwrap_or((NONE, "V".into()));
+        // Disusun dari kanan.
+        if hold != NONE {
+            let keys = shortcut::keys();
+            if let Some(i) = choose(ui, "key", &key, &keys) {
+                *value = format!("{hold}+{}", keys[i]);
+            }
+        }
+        let holds: Vec<String> = [NONE].into_iter().chain(shortcut::HOLDS).map(String::from).collect();
+        match choose(ui, "hold", hold, &holds) {
+            Some(0) => value.clear(),
+            Some(i) => *value = format!("{}+{key}", holds[i]),
+            None => {}
+        }
+    });
+}
+
 impl App {
     /// Menggambar elemen di tengah `rect`. `zoom` adalah ukuran modul pilihan pengguna.
-    fn draw_preview(&mut self, ui: &Ui, key: &str, elements: &[Element], rect: Rect, zoom: f32) {
+    fn draw_preview(&mut self, ui: &Ui, key: &str, elements: &[Element], coat: &Coat, rect: Rect, zoom: f32) {
         let points = ui.ctx().pixels_per_point();
         let dpi = (96.0 * points).round() as u32;
-        let Some((texture, pixels)) = self.previews.widget(ui.ctx(), key, elements, (dpi, zoom), None) else { return };
+        let Some((texture, pixels)) = self.previews.widget(ui.ctx(), key, elements, coat, (dpi, zoom), None) else { return };
         let mut size = pixels / points;
         // Dikecilkan kalau tidak muat, tidak pernah dibesarkan.
         size *= (rect.width() / size.x).min(rect.height() / size.y).min(1.0);
@@ -186,7 +216,7 @@ impl App {
         let top = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(size.x - 16.0, 62.0));
         ui.painter().rect_filled(top, 7.0, taskbar_color(self.previews.light));
         let elements = self.sample(index, Detail::Full);
-        self.draw_preview(ui, &format!("card-{id}"), &elements, top.shrink2(vec2(6.0, 4.0)), 1.0);
+        self.draw_preview(ui, &format!("card-{id}"), &elements, &Coat::default(), top.shrink2(vec2(6.0, 4.0)), 1.0);
         let mut on = self.cfg.shows(id);
         if !on {
             ui.painter().rect_filled(top, 7.0, p.card.gamma_multiply(0.55));
@@ -228,7 +258,7 @@ impl App {
                     let top = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(width - 16.0, 62.0));
                     ui.painter().rect_filled(top, 7.0, taskbar_color(self.previews.light));
                     let elements = [example("CPU", 0.42, look), example("RAM", 0.78, look)];
-                    self.draw_preview(ui, &format!("preset-{line}-{column}"), &elements, top.shrink2(vec2(6.0, 4.0)), 1.0);
+                    self.draw_preview(ui, &format!("preset-{line}-{column}"), &elements, &Coat::default(), top.shrink2(vec2(6.0, 4.0)), 1.0);
                     let at = pos2(rect.center().x, rect.bottom() - 19.0);
                     ui.painter().text(at, Align2::CENTER_CENTER, name, text(13.5), p.text);
                     if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -240,6 +270,10 @@ impl App {
             });
         }
         note(ui, "Tiap modul masih bisa dibedakan dari halamannya masing-masing.");
+
+        section(ui, "Warna semua modul");
+        note(ui, "Berlaku di semua modul sekaligus. Warna yang dipilih di halaman sebuah modul tetap menang.");
+        self.color_rows(ui, paint::EVERY, paint::shared());
 
         section(ui, "Susunan");
         card(ui, |ui| {
@@ -431,6 +465,10 @@ impl App {
             "mic" => note(ui, "Klik modulnya untuk mematikan mikrofon di semua aplikasi. Gulir untuk mengubah kepekaannya."),
             "weather" => self.weather_page(ui),
             "media" => self.media_page(ui),
+            "quake" => self.quake_page(ui),
+            "guard" => self.guard_page(ui),
+            "privacy" => self.privacy_page(ui),
+            "clipboard" => self.clipboard_page(ui),
             "todo" => self.todo_page(ui),
             "pomodoro" => self.pomodoro_page(ui),
             "calendar" | "stopwatch" => {}
@@ -460,6 +498,32 @@ impl App {
             id if is_stat(id) => self.gauge_page(ui, index, id),
             _ => {}
         }
+
+        let own = id == "pomodoro" || is_stat(id) && id != "net";
+        section(ui, if own { "Warna lainnya" } else { "Warna" });
+        self.color_rows(ui, id, paint::roles(id));
+    }
+
+    /// Semua warna yang bisa diganti. "A" mengembalikan warna bawaannya.
+    fn color_rows(&mut self, ui: &mut Ui, id: &str, roles: Vec<Role>) {
+        let mut chosen = self.cfg.colors.get(id).cloned().unwrap_or_default();
+        card(ui, |ui| {
+            for role in &roles {
+                let value = chosen.entry(role.key.into()).or_insert_with(|| "auto".into());
+                row(ui, role.name, role.detail, |ui| {
+                    ui.push_id(role.key, |ui| color_row(ui, value, &PAINTS, role.usual()));
+                });
+            }
+        });
+        chosen.retain(|_, value| parse_color(value).is_some());
+        if !chosen.is_empty() && button(ui, "Kembalikan semua warna bawaan") {
+            chosen.clear();
+        }
+        if chosen.is_empty() {
+            self.cfg.colors.remove(id);
+        } else {
+            self.cfg.colors.insert(id.into(), chosen);
+        }
     }
 
     /// Tiga tingkat tampilan berdampingan. Mengklik salah satunya mengunci modul di tingkat itu.
@@ -480,7 +544,7 @@ impl App {
                 ui.painter().rect_stroke(rect, 10.0, Stroke::new(if chosen { 2.0_f32 } else { 1.0 }, ink), StrokeKind::Inside);
                 let elements = self.sample(index, detail);
                 let place = Rect::from_min_max(rect.min + vec2(6.0, 6.0), rect.max - vec2(6.0, 24.0));
-                self.draw_preview(ui, &format!("detail-{share}"), &elements, place, display.scale());
+                self.draw_preview(ui, &format!("detail-{share}"), &elements, &Coat::of(&self.cfg, id), place, display.scale());
                 let name = MODES.iter().find(|m| m.0 == mode).map_or("", |m| m.1);
                 let ink = if self.previews.light { Color32::from_gray(0x60) } else { Color32::from_gray(0xA8) };
                 ui.painter().text(pos2(rect.center().x, rect.bottom() - 14.0), Align2::CENTER_CENTER, name, text(11.5), ink);
@@ -523,7 +587,7 @@ impl App {
                             (timer.running, timer.glyph, timer.level, timer.time) = (true, glyph("pomodoro"), 0.7, "17:30".into());
                         }
                     }
-                    self.draw_preview(ui, &format!("style-{id}-{key}"), &elements, top.shrink2(vec2(4.0, 2.0)), 1.0);
+                    self.draw_preview(ui, &format!("style-{id}-{key}"), &elements, &Coat::of(&self.cfg, id), top.shrink2(vec2(4.0, 2.0)), 1.0);
                     let at = pos2(rect.center().x, rect.bottom() - 15.0);
                     ui.painter().text(at, Align2::CENTER_CENTER, name, text(12.5), p.text);
                     if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -710,7 +774,7 @@ impl App {
         let mut look = self.cfg.look(id);
         card(ui, |ui| {
             row(ui, "Warna", if id == "fan" { "" } else { "A berarti otomatis, mengikuti beban" }, |ui| {
-                color_row(ui, &mut look.color, &stats::COLORS);
+                color_row(ui, &mut look.color, &stats::COLORS, None);
             });
             row(ui, "Tampilkan label", "", |ui| {
                 switch(ui, &mut look.label);
@@ -763,9 +827,9 @@ impl App {
         card(ui, |ui| {
             let city = self.cfg.weather.city.clone();
             let title = if city.is_empty() { "Belum ada kota" } else { &city };
-            row(ui, title, "Nama kota dikirim ke Open-Meteo untuk mengambil cuaca", |ui| {
+            row(ui, title, "Kota, kecamatan, atau koordinat. Yang kamu cari dikirim ke Open-Meteo dan OpenStreetMap", |ui| {
                 let go = primary(ui, "Cari");
-                let input = field(ui, &mut self.search.query, "Cari kota…", 180.0);
+                let input = field(ui, &mut self.search.query, "Cari kota atau kecamatan…", 200.0);
                 let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if go || enter {
                     let query = self.search.query.clone();
@@ -799,16 +863,119 @@ impl App {
         }
         if let Some(place) = chosen {
             self.search = Search::default();
-            let fahrenheit = self.cfg.weather.fahrenheit;
-            self.cfg.weather =
-                WeatherConfig { city: place.name, latitude: place.at.map(|a| a.0), longitude: place.at.map(|a| a.1), fahrenheit };
+            let (latitude, longitude) = (place.at.map(|a| a.0), place.at.map(|a| a.1));
+            self.cfg.weather = WeatherConfig { city: place.name, latitude, longitude, ..self.cfg.weather.clone() };
         }
-        section(ui, "Satuan");
+        section(ui, "Pilihan");
         card(ui, |ui| {
             row(ui, "Suhu", "", |ui| {
                 segmented(ui, &mut self.cfg.weather.fahrenheit, &[(false, "Celsius"), (true, "Fahrenheit")]);
             });
+            row(ui, "Ikon bergerak di taskbar", "Berhenti saat ada layar penuh atau penghemat baterai menyala", |ui| {
+                switch(ui, &mut self.cfg.weather.animate);
+            });
+            row(ui, "Langit bergerak di pop-up", "Hujan, angin, awan, petir, dan bintang sesuai cuacanya", |ui| {
+                switch(ui, &mut self.cfg.weather.animate_popup);
+            });
+            row(ui, "Ingatkan sebelum hujan", "Satu notifikasi per hujan, sekitar setengah jam sebelum turun. Ini perkiraan, bisa meleset", |ui| {
+                switch(ui, &mut self.cfg.weather.rain_alert);
+            });
         });
+    }
+
+    fn quake_page(&mut self, ui: &mut Ui) {
+        section(ui, "Gempa dekat");
+        let home = prayer::place(&self.cfg).map(|p| p.0);
+        let quake = &mut self.cfg.quake;
+        card(ui, |ui| {
+            let detail = home.map_or("Pilih dulu di halaman Cuaca atau Jadwal salat".into(), |city| format!("Jarak dihitung dari {city}"));
+            row(ui, "Kota", &detail, |_| {});
+            row(ui, "Ingatkan kalau ada gempa dekat", "Juga kalau getarannya dilaporkan terasa di kotamu", |ui| {
+                switch(ui, &mut quake.notify);
+            });
+            row(ui, "Dianggap dekat", "", |ui| {
+                slider(ui, &mut quake.radius, 50..=1000, " km");
+            });
+            row(ui, "Tampil hanya kalau dekat", "Modulnya sembunyi kalau tidak ada gempa dekat dalam sehari terakhir", |ui| {
+                switch(ui, &mut quake.near_only);
+            });
+        });
+        note(ui, "Data: BMKG (Badan Meteorologi, Klimatologi, dan Geofisika). Ini bukan peringatan dini: datanya terbit beberapa menit setelah gempa. Selama modulnya tampil, Sekilas mengambil daftar gempa yang sama untuk semua orang tiap tiga menit; kotamu tidak dikirim.");
+    }
+
+    fn guard_page(&mut self, ui: &mut Ui) {
+        section(ui, "Batas");
+        let guard = &mut self.cfg.guard;
+        card(ui, |ui| {
+            row(ui, "RAM terpakai", "Lebih dari sepuluh detik", |ui| {
+                slider(ui, &mut guard.ram, 50..=99, "%");
+            });
+            row(ui, "Prosesor", "Lebih dari setengah menit", |ui| {
+                slider(ui, &mut guard.cpu, 50..=99, "%");
+            });
+            row(ui, "Suhu GPU", "Hanya kalau modul GPU juga tampil", |ui| {
+                slider(ui, &mut guard.temperature, 50..=99, "°C");
+            });
+            row(ui, "Isi drive", "Drive mana pun di laptop ini", |ui| {
+                slider(ui, &mut guard.disk, 50..=99, "%");
+            });
+        });
+        section(ui, "Perilaku");
+        card(ui, |ui| {
+            row(ui, "Ingatkan kalau ada masalah", "Satu notifikasi per masalah, lengkap dengan aplikasi penyebabnya", |ui| {
+                switch(ui, &mut guard.notify);
+            });
+            row(ui, "Sembunyikan saat aman", "Modulnya baru muncul kalau ada masalah", |ui| {
+                switch(ui, &mut guard.hide_calm);
+            });
+        });
+        note(ui, "Tombol Tutup di pop-upnya sama dengan menekan X di jendela aplikasi, jadi pekerjaan yang belum disimpan tetap ditanyakan. Tidak ada yang dimatikan paksa.");
+    }
+
+    fn clipboard_page(&mut self, ui: &mut Ui) {
+        let clipboard = &mut self.cfg.clipboard;
+        section(ui, "Perekam");
+        card(ui, |ui| {
+            row(ui, "Rekam yang disalin", "Teks, gambar, dan file", |ui| {
+                switch(ui, &mut clipboard.record);
+            });
+            row(ui, "Tetap merekam tanpa tombol", "Perekam dan shortcutnya jalan walaupun modul ini tidak tampil", |ui| {
+                switch(ui, &mut clipboard.background);
+            });
+            row(ui, "Simpan selama", "Yang disematkan tidak pernah dihapus", |ui| {
+                slider(ui, &mut clipboard.days, 1..=90, " hari");
+            });
+            row(ui, "Tampilkan salinan terakhir di taskbar", "Hati-hati kalau layarmu sering dilihat orang", |ui| {
+                switch(ui, &mut clipboard.show_last);
+            });
+        });
+        section(ui, "Shortcut");
+        card(ui, |ui| {
+            row(ui, "Tempel salinan terakhir", "Langsung ditempel di aplikasi yang sedang dipakai", |ui| {
+                shortcut_row(ui, "paste", &mut clipboard.paste_shortcut);
+            });
+            row(ui, "Buka clipboard", "Pilih dengan panah dan Enter, atau ketik untuk mencari", |ui| {
+                shortcut_row(ui, "open", &mut clipboard.open_shortcut);
+            });
+        });
+        if !clipboard.paste_shortcut.is_empty() && clipboard.paste_shortcut == clipboard.open_shortcut {
+            note(ui, "Kedua shortcut sama, jadi hanya yang pertama yang jalan.");
+        }
+        note(ui, "Riwayatnya hanya ada di komputer ini dan terkunci dengan akun Windows-mu. Salinan yang ditandai rahasia, misalnya dari pengelola kata sandi, tidak direkam.");
+    }
+
+    fn privacy_page(&mut self, ui: &mut Ui) {
+        section(ui, "Perilaku");
+        let privacy = &mut self.cfg.privacy;
+        card(ui, |ui| {
+            row(ui, "Tampil juga saat tidak dipakai", "Kalau mati, modulnya muncul hanya selama mikrofon atau kamera dipakai", |ui| {
+                switch(ui, &mut privacy.always);
+            });
+            row(ui, "Ingatkan saat mulai dipakai", "Notifikasi tanpa suara", |ui| {
+                switch(ui, &mut privacy.notify);
+            });
+        });
+        note(ui, "Sumbernya catatan Windows, sama dengan halaman Privasi di Setelan. Sekilas tidak pernah membuka mikrofon atau kameramu, dan catatannya tidak dikirim ke mana pun.");
     }
 
     fn media_page(&mut self, ui: &mut Ui) {
@@ -831,6 +998,18 @@ impl App {
                 switch(ui, &mut media.open_on_hover);
             });
         });
+        section(ui, "Lirik berjalan");
+        card(ui, |ui| {
+            row(ui, "Tampilkan lirik", "Di taskbar dan di pop-up. Judul, penyanyi, album, dan panjang lagu dikirim ke LRCLIB", |ui| {
+                switch(ui, &mut media.lyrics);
+            });
+            if media.lyrics {
+                row(ui, "Juga untuk browser", "Judul video yang kamu putar di browser ikut dikirim untuk dicarikan liriknya", |ui| {
+                    switch(ui, &mut media.lyrics_browser);
+                });
+            }
+        });
+        note(ui, "Lirik dari LRCLIB, layanan gratis tanpa akun. Tidak semua lagu punya lirik bertanda waktu. Klik sebuah baris di pop-up untuk melompat ke bagian itu.");
         note(ui, "Bekerja dengan Spotify, YouTube di browser, dan pemutar lain yang muncul di kontrol media Windows.");
     }
 
@@ -861,7 +1040,7 @@ impl App {
             ui.add_space(6.0);
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
                 let add = primary(ui, "Tambah");
-                let hint = if notes { "Catatan baru…" } else { "Tugas baru…" };
+                let hint = if notes { "Catatan baru…" } else { "Tugas baru, misalnya: besok jam 9 kirim laporan" };
                 let width = ui.available_width();
                 let input = field(ui, &mut self.draft, hint, width);
                 let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -870,7 +1049,7 @@ impl App {
                     if notes {
                         self.book.notes.insert(0, entry);
                     } else {
-                        self.book.add_task(&entry);
+                        self.book.add_written(&entry, now());
                     }
                     changed = true;
                     input.request_focus();
@@ -879,6 +1058,9 @@ impl App {
             changed |= if notes { edit_notes(ui, &mut self.book.notes) } else { self.edit_tasks(ui) };
             ui.add_space(6.0);
         });
+        if !notes {
+            note(ui, "Tulis waktunya langsung di tugasnya: “jam 3”, “30 menit lagi”, “5 Januari”, atau “tiap senin jam 10”. Sekilas akan mengingatkan saat waktunya tiba.");
+        }
         if !notes && self.book.open_tasks() < self.book.tasks.len() && button(ui, "Bersihkan yang selesai") {
             self.book.clear_done();
             changed = true;
@@ -890,9 +1072,13 @@ impl App {
 
     fn edit_tasks(&mut self, ui: &mut Ui) -> bool {
         let p = Palette::of(ui);
-        let (mut toggle, mut remove, mut raise, mut changed) = (None, None, None, false);
+        let (mut toggle, mut remove, mut raise, mut silence, mut changed) = (None, None, None, None, false);
         let open = self.book.open_tasks();
-        for (i, Task { text: entry, done }) in self.book.tasks.iter_mut().enumerate() {
+        let now = now();
+        for (i, task) in self.book.tasks.iter_mut().enumerate() {
+            let label = task.due_label(now);
+            let late = !task.done && task.due().is_some_and(|due| due < now);
+            let Task { text: entry, done, .. } = task;
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 if icon_button(ui, '\u{E74D}', "Hapus") {
@@ -900,6 +1086,12 @@ impl App {
                 }
                 if i > 0 && i < open && icon_button(ui, '\u{E74A}', "Naikkan") {
                     raise = Some(i);
+                }
+                if let Some(label) = label {
+                    if icon_button(ui, '\u{E711}', "Buang pengingat") {
+                        silence = Some(i);
+                    }
+                    ui.label(egui::RichText::new(label).font(text(12.0)).color(if late { p.bad } else { p.dim }));
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
@@ -924,12 +1116,15 @@ impl App {
             self.book.tasks.swap(i, i - 1);
         }
         if let Some(i) = toggle {
-            self.book.toggle_task(i);
+            self.book.toggle_task(i, now);
+        }
+        if let Some(i) = silence {
+            self.book.tasks[i].set_due(None);
         }
         if let Some(i) = remove {
             self.book.tasks.remove(i);
         }
-        changed || raise.or(toggle).or(remove).is_some()
+        changed || raise.or(toggle).or(remove).or(silence).is_some()
     }
 
     fn pomodoro_page(&mut self, ui: &mut Ui) {
@@ -980,10 +1175,10 @@ impl App {
         card(ui, |ui| {
             let choices = &stats::COLORS[1..];
             row(ui, "Fokus", "", |ui| {
-                ui.push_id("focus", |ui| color_row(ui, &mut p.focus_color, choices));
+                ui.push_id("focus", |ui| color_row(ui, &mut p.focus_color, choices, None));
             });
             row(ui, "Istirahat", "", |ui| {
-                ui.push_id("break", |ui| color_row(ui, &mut p.break_color, choices));
+                ui.push_id("break", |ui| color_row(ui, &mut p.break_color, choices, None));
             });
         });
 

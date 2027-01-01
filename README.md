@@ -27,10 +27,14 @@ File exe-nya belum ditandatangani, jadi Windows SmartScreen mungkin bertanya saa
 | --- | --- |
 | Laci, sampai tiga | Membuka modul-modul yang disimpan di dalamnya |
 | Sistem | Gabungan statistik dengan grafik, tiap inti prosesor, dan aplikasi terberat |
-| Cuaca | Prakiraan per jam dan enam hari |
-| Lagu | Detail, progres, dan kontrol lengkap |
+| Cuaca | Hujan tiga jam ke depan, prakiraan per jam dan enam hari |
+| Info gempa | Gempa terbaru dari BMKG beserta jaraknya dari kota pilihan |
+| Penjaga laptop | Aplikasi terberat saat RAM, prosesor, suhu, atau disk kelewat batas |
+| Mikrofon dan kamera | Aplikasi yang sedang atau terakhir memakainya |
+| Lagu | Detail, progres, kontrol lengkap, dan lirik berjalan |
 | Volume dan mikrofon | Penggeser, volume per aplikasi, dan senyap |
-| To-do dan catatan | Daftar yang bisa langsung diisi |
+| To-do dan catatan | Daftar yang bisa langsung diisi, dengan pengingat dari kalimat biasa seperti "besok jam 9 kirim laporan" |
+| Clipboard | Semua yang pernah disalin, termasuk gambar dan file, untuk dicari dan ditempel lagi |
 | Pomodoro | Mulai atau jeda, dengan enam gaya dan bunyi saat berganti fase |
 | CPU, RAM, GPU, suhu GPU, penyimpanan, baterai, internet | Pop-up detail |
 | Kipas | Berputar mengikuti RPM asli, dengan pop-up detail |
@@ -46,6 +50,10 @@ File exe-nya belum ditandatangani, jadi Windows SmartScreen mungkin bertanya saa
 - **Geser dan ubah ukuran.** Seret modul ke mana saja di taskbar. Ctrl+gulir mengubah ukurannya dari 70 sampai 125 persen.
 - **Gabungkan.** Seret modul ke atas modul lain, tahan sebentar, lalu lepas. Hasilnya laci, atau tampilan sistem yang lebih detail kalau keduanya statistik.
 - **Menu klik kanan yang jelas.** Semua pilihan satu modul terlihat sekaligus, dan perubahannya langsung tampil.
+- **Clipboard yang ingat.** Salinan disimpan 30 hari, juga setelah laptop dimatikan. `Ctrl+Alt+V` menempel yang terakhir dan `Ctrl+Alt+C` membuka riwayatnya; keduanya bisa diganti. Nyalakan modul Clipboard untuk mulai merekam.
+- **Cuaca yang hidup.** Hujan, angin, awan, petir, dan bintang bergerak di pop-up sesuai cuacanya, dan ikon di taskbar ikut bergerak. Berhenti sendiri saat ada layar penuh atau penghemat baterai menyala.
+- **Warna bebas.** Setiap warna di setiap modul bisa diganti, satu per satu atau sekaligus.
+- **Cuaca sampai kecamatan.** Cari nama kota atau kecamatan, atau tempel koordinat dari Google Maps.
 - **Pembaruan.** Sekilas memberi tahu saat ada versi baru. Tidak ada yang dipasang tanpa persetujuan.
 
 ## Aplikasi pengaturan
@@ -59,18 +67,27 @@ File exe-nya belum ditandatangani, jadi Windows SmartScreen mungkin bertanya saa
 Sekilas tidak punya akun, iklan, atau pelacakan. Setelan, tugas, dan catatan hanya disimpan di komputer. Yang dihubungi lewat internet hanya:
 
 - **Open-Meteo**, dengan nama kota yang dicari dan koordinat kota pilihan, kalau modul cuaca menyala.
+- **OpenStreetMap**, dengan nama tempat yang kamu cari di halaman cuaca.
+- **LRCLIB**, dengan judul, penyanyi, album, dan durasi lagu, kalau lirik berjalan dinyalakan. Awalnya mati, dan lagu dari browser punya izin sendiri.
+- **BMKG**, untuk mengambil daftar gempa, kalau info gempa menyala. Jaraknya dihitung di komputer, jadi lokasi tidak dikirim.
 - **GitHub**, dua kali sehari untuk memeriksa versi baru. Bisa dimatikan di **Umum > Pembaruan**.
+
+Riwayat clipboard tidak pernah dikirim ke mana pun dan dienkripsi dengan akun Windows pengguna. Salinan yang ditandai rahasia, misalnya dari pengelola kata sandi, tidak direkam.
+
+Penanda mikrofon dan kamera hanya membaca catatan pemakaian milik Windows, tanpa pernah membuka mikrofon atau kameranya.
 
 File pembaruan harus cocok dengan SHA-256 yang dicatat GitHub sebelum dijalankan.
 
 ## Batasan
 
 - RPM kipas dibaca dari driver ASUS (`\\.\ATKACPI`) dengan perintah baca saja, jadi kecepatan kipas tidak pernah diubah. Di laptop merek lain modul ini kosong.
+- Info gempa bukan peringatan dini. Datanya baru ada setelah BMKG menerbitkannya.
+- Lirik hanya muncul untuk lagu yang tersedia di LRCLIB.
 - Widget menempel ke taskbar milik Windows Explorer, jadi pembaruan besar Windows bisa saja mengubah perilakunya.
 
 ## File dan perintah
 
-Data ada di sebelah exe, yaitu `%LOCALAPPDATA%\Programs\Sekilas`: `config.toml` untuk setelan, `todo.json` untuk tugas dan catatan, dan `riwayat.json` untuk menit fokus per hari.
+Data ada di sebelah exe, yaitu `%LOCALAPPDATA%\Programs\Sekilas`: `config.toml` untuk setelan, `todo.json` untuk tugas dan catatan, `riwayat.json` untuk menit fokus per hari, dan folder `clipboard` untuk riwayat salinan.
 
 | Perintah | Yang berjalan |
 | --- | --- |
@@ -100,7 +117,10 @@ Hasilnya di `target/release/sekilas.exe`. Visual Studio tidak diperlukan. Bebera
 | `src/widget.rs` | Jendela widget di taskbar, geser, dan pop-up |
 | `src/layout.rs`, `src/lineup.rs` | Pembagian ruang dan pemilihan tingkat tampilan |
 | `src/render.rs`, `src/canvas.rs` | Gambar dengan GDI |
+| `src/sky.rs`, `src/scene.rs` | Ikon cuaca dan langit bergerak di pop-up |
+| `src/paint.rs` | Peran warna tiap modul dan warna pilihan pengguna |
 | `src/modules/` | Data dan perilaku tiap modul |
+| `src/clips/` | Perekam clipboard, penyimpanannya, dan shortcut |
 | `src/popup/` | Pop-up dan menu klik kanan |
 | `src/settings/` | Aplikasi pengaturan dengan egui |
 | `src/update.rs`, `src/install.rs` | Pembaruan dan pemasangan |
@@ -113,4 +133,4 @@ Merilis: naikkan versi di `Cargo.toml`, tulis perubahannya di `CHANGELOG.md`, la
 
 ## Lisensi
 
-[MIT](LICENSE). Data cuaca dari [Open-Meteo](https://open-meteo.com).
+[MIT](LICENSE). Data cuaca dari [Open-Meteo](https://open-meteo.com), nama tempat dari [OpenStreetMap](https://www.openstreetmap.org/copyright), gempa dari [BMKG](https://www.bmkg.go.id), dan lirik dari [LRCLIB](https://lrclib.net).

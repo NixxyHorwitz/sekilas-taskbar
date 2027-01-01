@@ -110,24 +110,26 @@ impl Theme {
                 canvas.fill(Area { h: self.px(18.0), ..page }, self.px(6.0), 0xFF00_0000 | color);
                 canvas.fill(Area { y: band.y + band.h, h: page.h - band.h, ..page }, self.px(6.0), 0xFFF6F7FB);
                 canvas.fill(Area { y: band.y + band.h, h: self.px(8.0), ..page }, 0.0, 0xFFF6F7FB);
-                canvas.text(self.font(Face::Strong, 7.5), head, band, 0xFFFFFFFF, DT_CENTER);
+                canvas.text(self.font(Face::Strong, 7.5), head, band, canvas.on(0xFF00_0000 | color), DT_CENTER);
                 let body = Area { y: page.y + band.h, h: page.h - band.h - 1.0, ..page };
                 let size = if number.chars().count() > 3 { 10.0 } else if number.chars().count() > 2 { 12.0 } else { 15.0 };
                 canvas.text(self.font(Face::Strong, size), number, body, 0xFF20242E, DT_CENTER);
             }
             Mark::Badge { glyph, color } => {
                 let tile = Area::circle(cx, cy, self.px(15.0));
-                canvas.fill(tile, self.px(8.0), if color.is_none() { BRAND } else { self.tint(*color) });
-                canvas.text(self.font(Face::Icon, 15.0), &glyph.to_string(), tile, 0xFFFFFFFF, DT_CENTER);
+                let color = if color.is_none() { BRAND } else { self.tint(*color) };
+                canvas.fill(tile, self.px(8.0), color);
+                canvas.text(self.font(Face::Icon, 15.0), &glyph.to_string(), tile, canvas.on(color), DT_CENTER);
             }
             Mark::Flip(cards) => {
                 for (k, text) in cards.iter().enumerate() {
                     let x = a.x + self.px(4.0 + k as f32 * (FLIP.0 + 3.0));
                     let card = Area::new(x, cy - self.px(FLIP.1 / 2.0), self.px(FLIP.0), self.px(FLIP.1));
                     self.folding(canvas, card, (k, text), |canvas, text| {
-                        canvas.fill(card, self.px(5.0), if self.is_light() { 0xFF2B2E37 } else { 0xFF34363F });
+                        let color = if self.is_light() { 0xFF2B2E37 } else { 0xFF34363F };
+                        canvas.fill(card, self.px(5.0), color);
                         canvas.fill(Area { y: cy, h: card.h / 2.0, ..card }, self.px(5.0), 0x14FFFFFF);
-                        canvas.text(self.font(Face::Strong, 15.0), text, card, 0xFFFFFFFF, DT_CENTER);
+                        canvas.text(self.font(Face::Strong, 15.0), text, card, canvas.on(color), DT_CENTER);
                         canvas.fill(Area { y: cy.floor(), h: 1.0, ..card }, 0.0, 0x90000000);
                     });
                 }

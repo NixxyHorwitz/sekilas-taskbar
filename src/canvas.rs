@@ -1,11 +1,12 @@
 //! Bitmap ARGB dengan tepi halus, jadi latar taskbar tetap terlihat di belakang widget.
 
 use crate::cover::Picture;
+use crate::paint::is_bright;
 use std::ffi::c_void;
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::*;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Area {
     pub x: f32,
     pub y: f32,
@@ -136,18 +137,23 @@ pub struct Canvas {
     height: i32,
     /// Baris yang boleh digambar, untuk daftar yang bisa digulir.
     clip: (i32, i32),
+    /// Kartu bersudut bulat yang membatasi bentuk, tapi tidak teks.
+    mask_card: Option<(Area, f32)>,
+    /// Warna bawaan dan pengganti pilihan pengguna, 0xRRGGBB. Lihat `paint`.
+    pub dyes: Vec<(u32, u32)>,
 }
 
 impl Canvas {
     pub fn new(width: i32, height: i32) -> Option<Self> {
         let (out, mask) = (Surface::new(width, height)?, Mask::new(256, 64)?);
-        Some(Self { out, mask, stride: width, rows: height, width, height, clip: (0, height) })
+        Some(Self { out, mask, stride: width, rows: height, width, height, clip: (0, height), mask_card: None, dyes: Vec::new() })
     }
 
     /// Mengosongkan kanvas untuk gambar berikutnya. Bitmap baru hanya dibuat kalau kurang besar.
     pub fn reset(&mut self, width: i32, height: i32) -> Option<()> {
         if width > self.stride || height > self.rows {
-            *self = Self::new(width.max(self.stride), height.max(self.rows))?;
+            let dyes = std::mem::take(&mut self.dyes);
+            *self = Self { dyes, ..Self::new(width.max(self.stride), height.max(self.rows))? };
         }
         (self.width, self.height, self.clip) = (width, height, (0, height));
         for y in 0..height {
@@ -164,9 +170,48 @@ impl Canvas {
         });
     }
 
+    /// Membatasi bentuk berikutnya ke kartu bersudut bulat. `None` mencabut batasnya.
+    pub fn set_mask(&mut self, card: Option<(Area, f32)>) {
+        self.mask_card = card;
+    }
+
+    /// Warna yang benar-benar dipakai untuk `color`, dengan alpha yang sama.
+    pub fn dyed(&self, color: u32) -> u32 {
+        let new = self.dyes.iter().find(|d| d.0 == color & 0xFF_FFFF);
+        new.map_or(color, |d| color & 0xFF00_0000 | d.1)
+    }
+
+    /// Tulisan putih di atas `color`, atau hitam kalau pengguna menggantinya dengan warna terang.
+    pub fn on(&self, color: u32) -> u32 {
+        let new = self.dyed(color);
+        if new != color && is_bright(new) { 0xFF1A_1B20 } else { 0xFFFF_FFFF }
+    }
+
     /// Salinan piksel sebagai ARGB premultiplied, baris demi baris.
     pub fn pixels(&mut self) -> Vec<u32> {
         (0..self.height).flat_map(|y| self.row(y).to_vec()).collect()
+    }
+
+    fn inside(&self, a: Area) -> RECT {
+        let (left, top) = ((a.x.floor() as i32).clamp(0, self.width), (a.y.floor() as i32).clamp(0, self.height));
+        let (right, bottom) = (((a.x + a.w).ceil() as i32).clamp(left, self.width), ((a.y + a.h).ceil() as i32).clamp(top, self.height));
+        RECT { left, top, right, bottom }
+    }
+
+    /// Salinan bagian `a`, untuk dikembalikan dengan [`Self::paste`].
+    pub fn copy(&mut self, a: Area) -> Vec<u32> {
+        let r = self.inside(a);
+        (r.top..r.bottom).flat_map(|y| self.row(y)[r.left as usize..r.right as usize].to_vec()).collect()
+    }
+
+    /// Mengembalikan salinan bagian `a`, dan melaporkan letaknya dalam piksel utuh.
+    pub fn paste(&mut self, a: Area, pixels: &[u32]) -> RECT {
+        let r = self.inside(a);
+        let width = (r.right - r.left).max(1) as usize;
+        for (y, line) in (r.top..r.bottom).zip(pixels.chunks_exact(width)) {
+            self.row(y)[r.left as usize..r.right as usize].copy_from_slice(line);
+        }
+        r
     }
 
     fn row(&mut self, y: i32) -> &mut [u32] {
@@ -185,21 +230,56 @@ impl Canvas {
         SIZE { cx: self.width, cy: self.height }
     }
 
+    #[inline]
     fn blend(&mut self, x: i32, y: i32, color: u32, coverage: f32) {
-        let alpha = (color >> 24) as f32 / 255.0 * coverage;
-        if alpha <= 0.0 {
+        let alpha = ((color >> 24) as f32 * coverage + 0.5) as u32;
+        if alpha == 0 {
             return;
         }
         // Pemanggil selalu membatasi koordinat ke ukuran kanvas.
         let pixel = unsafe { &mut *self.out.pixels.add((y * self.stride + x) as usize) };
-        let mix = |shift: u32, source: f32| {
-            let below = (*pixel >> shift & 0xFF) as f32;
-            ((source * alpha + below * (1.0 - alpha)).round() as u32).min(255) << shift
+        if alpha >= 255 {
+            *pixel = color | 0xFF00_0000;
+            return;
+        }
+        // Dua saluran sekaligus: merah dan biru, lalu alpha dan hijau. Pembagian 255 yang tepat.
+        let keep = 255 - alpha;
+        let over = |source: u32, below: u32| {
+            let sum = source * alpha + below * keep + 0x0080_0080;
+            (sum + (sum >> 8 & 0x00FF_00FF)) >> 8 & 0x00FF_00FF
         };
-        *pixel = mix(24, 255.0)
-            | mix(16, (color >> 16 & 0xFF) as f32)
-            | mix(8, (color >> 8 & 0xFF) as f32)
-            | mix(0, (color & 0xFF) as f32);
+        let (below, above) = (*pixel, color | 0xFF00_0000);
+        *pixel = over(above & 0x00FF_00FF, below & 0x00FF_00FF) | over(above >> 8 & 0x00FF_00FF, below >> 8 & 0x00FF_00FF) << 8;
+    }
+
+    /// Persegi bersudut bulat yang warnanya hanya bergantung pada baris. Bagian tengah tiap baris
+    /// cakupannya sama, jadi cukup dihitung sekali.
+    fn rows(&mut self, a: Area, radius: f32, color_at: impl Fn(f32) -> u32) {
+        if self.mask_card.is_some() {
+            return self.shade(a, |x, y| (color_at(y), rounded(a, radius, x, y)));
+        }
+        let (left, right) = ((a.x.floor() as i32).max(0), ((a.x + a.w).ceil() as i32).min(self.width));
+        let (top, bottom) = ((a.y.floor() as i32).max(self.clip.0), ((a.y + a.h).ceil() as i32).min(self.clip.1));
+        let round = radius.min(a.w / 2.0).min(a.h / 2.0).max(1.0);
+        let from = ((a.x + round).ceil() as i32).clamp(left, right.max(left));
+        let to = ((a.x + a.w - round).floor() as i32).clamp(from, right.max(from));
+        for y in top..bottom {
+            let at = y as f32 + 0.5;
+            let color = color_at(at);
+            for x in (left..from).chain(to..right) {
+                self.blend(x, y, color, rounded(a, radius, x as f32 + 0.5, at));
+            }
+            if from < to {
+                let coverage = rounded(a, radius, (from + to) as f32 / 2.0, at);
+                if coverage >= 1.0 && color >> 24 == 255 {
+                    self.row(y)[from as usize..to as usize].fill(color);
+                } else if coverage > 0.0 {
+                    for x in from..to {
+                        self.blend(x, y, color, coverage);
+                    }
+                }
+            }
+        }
     }
 
     /// Menggambar tiap piksel di dalam `a`; `paint` memberi warna dan cakupannya.
@@ -208,6 +288,22 @@ impl Canvas {
         let top = (a.y.floor() as i32).max(self.clip.0);
         let right = ((a.x + a.w).ceil() as i32).min(self.width);
         let bottom = ((a.y + a.h).ceil() as i32).min(self.clip.1);
+        if let Some((card, radius)) = self.mask_card {
+            let (left, right) = (left.max(card.x.floor() as i32), right.min((card.x + card.w).ceil() as i32));
+            let core = (card.x + radius.max(1.0), card.x + card.w - radius.max(1.0));
+            for y in top.max(card.y.floor() as i32)..bottom.min((card.y + card.h).ceil() as i32) {
+                let middle = rounded(card, radius, card.x + card.w / 2.0, y as f32 + 0.5);
+                for x in left..right {
+                    let at = (x as f32 + 0.5, y as f32 + 0.5);
+                    let (color, coverage) = paint(at.0, at.1);
+                    if coverage > 0.0 {
+                        let edge = if at.0 > core.0 && at.0 < core.1 { middle } else { rounded(card, radius, at.0, at.1) };
+                        self.blend(x, y, color, coverage.min(1.0) * edge);
+                    }
+                }
+            }
+            return;
+        }
         for y in top..bottom {
             for x in left..right {
                 let (color, coverage) = paint(x as f32 + 0.5, y as f32 + 0.5);
@@ -217,11 +313,15 @@ impl Canvas {
     }
 
     pub fn fill(&mut self, a: Area, radius: f32, color: u32) {
-        self.fill_until(a, radius, color, f32::MAX);
+        if a.w > 0.0 && a.h > 0.0 {
+            let color = self.dyed(color);
+            self.rows(a, radius, |_| color);
+        }
     }
 
     /// Seperti `fill`, tapi hanya sampai koordinat x tertentu.
     pub fn fill_until(&mut self, a: Area, radius: f32, color: u32, right: f32) {
+        let color = self.dyed(color);
         if a.w > 0.0 && a.h > 0.0 {
             self.shade(a, |x, y| (color, rounded(a, radius, x, y) * (right - x + 0.5).clamp(0.0, 1.0)));
         }
@@ -278,17 +378,21 @@ impl Canvas {
         }
     }
 
-    /// Gambar persegi dengan sudut membulat.
+    /// Gambar dengan sudut membulat.
     pub fn picture(&mut self, a: Area, radius: f32, picture: &Picture) {
         let side = picture.side as usize;
+        let rows = picture.pixels.len() / side.max(1);
+        if rows == 0 {
+            return;
+        }
         self.shade(a, |x, y| {
             // Rata-rata empat titik per piksel, supaya tetap halus saat diperkecil.
             let mut sum = [0u32; 4];
             for (dx, dy) in [(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)] {
-                let at = |value: f32, from: f32, size: f32| {
-                    (((value - from) / size * side as f32) as usize).min(side - 1)
+                let at = |value: f32, from: f32, size: f32, count: usize| {
+                    (((value - from) / size * count as f32) as usize).min(count - 1)
                 };
-                let pixel = picture.pixels[at(y + dy, a.y, a.h) * side + at(x + dx, a.x, a.w)];
+                let pixel = picture.pixels[at(y + dy, a.y, a.h, rows) * side + at(x + dx, a.x, a.w, side)];
                 for (total, shift) in sum.iter_mut().zip([0, 8, 16, 24]) {
                     *total += pixel >> shift & 0xFF;
                 }
@@ -300,6 +404,7 @@ impl Canvas {
 
     /// Bayangan lembut di sekeliling `a`.
     pub fn shadow(&mut self, a: Area, radius: f32, blur: f32, color: u32) {
+        let color = self.dyed(color);
         let outer = Area::new(a.x - blur, a.y - blur, a.w + 2.0 * blur, a.h + 2.0 * blur);
         self.shade(outer, |x, y| {
             let far = (distance(a, radius, x, y) / blur).clamp(0.0, 1.0);
@@ -309,6 +414,7 @@ impl Canvas {
 
     /// Lima bilah melengkung di dalam rumah kipas. `turn` adalah posisi putaran, 0.0 sampai 1.0.
     pub fn fan(&mut self, (cx, cy): (f32, f32), radius: f32, turn: f32, color: u32, frame: u32) {
+        let color = self.dyed(color);
         const BLADES: f32 = 5.0;
         const FILLED: f32 = 0.6;
         let tau = std::f32::consts::TAU;
@@ -316,7 +422,7 @@ impl Canvas {
         let (hub, tip) = (radius * 0.24, radius * 0.82);
         self.shade(Area::circle(cx, cy, radius), |x, y| {
             let (dx, dy) = (x - cx, y - cy);
-            let r = dx.hypot(dy);
+            let r = length(dx, dy);
             let angle = dx.atan2(-dy) / tau - turn - 0.16 * r / radius;
             let along = (angle * BLADES).rem_euclid(1.0);
             // Jarak ke tepi bilah terdekat, dalam piksel.
@@ -329,24 +435,36 @@ impl Canvas {
     /// Warna bergradasi dari atas ke bawah, dihitung terhadap rentang `span` supaya
     /// beberapa bentuk yang bertumpuk terlihat menyatu.
     pub fn gradient(&mut self, a: Area, radius: f32, colors: (u32, u32), span: (f32, f32)) {
-        self.shade(a, |x, y| (mix(colors, span, y), rounded(a, radius, x, y)));
+        let colors = (self.dyed(colors.0), self.dyed(colors.1));
+        self.rows(a, radius, |y| mix(colors, span, y));
     }
 
     /// Bentuk bebas di dalam `a`, dari jarak ke tepinya dalam piksel (negatif di dalam).
     pub fn shape(&mut self, a: Area, colors: (u32, u32), span: (f32, f32), distance: impl Fn(f32, f32) -> f32) {
+        let colors = (self.dyed(colors.0), self.dyed(colors.1));
+        // Warnanya sama sepanjang baris, jadi cukup dicampur sekali per baris.
+        let row = std::cell::Cell::new((f32::NAN, 0));
         self.shade(a, |x, y| {
             let coverage = 0.5 - distance(x, y);
-            (if coverage > 0.0 { mix(colors, span, y) } else { 0 }, coverage)
+            if coverage <= 0.0 {
+                return (0, 0.0);
+            }
+            if row.get().0 != y {
+                row.set((y, mix(colors, span, y)));
+            }
+            (row.get().1, coverage)
         });
     }
 
     /// Seperti `fill`, tapi hanya dari koordinat y tertentu ke bawah.
     pub fn fill_from(&mut self, a: Area, radius: f32, color: u32, top: f32) {
+        let color = self.dyed(color);
         self.shade(a, |x, y| (color, rounded(a, radius, x, y) * (y - top + 0.5).clamp(0.0, 1.0)));
     }
 
     /// Busur dengan ujung bulat. `from` dan `sweep` dalam putaran, dihitung dari jam 12.
     pub fn arc(&mut self, (cx, cy): (f32, f32), radius: f32, thickness: f32, from: f32, sweep: f32, color: u32) {
+        let color = self.dyed(color);
         let tau = std::f32::consts::TAU;
         let middle = radius - thickness / 2.0;
         let tip = |turn: f32| (cx + (turn * tau).sin() * middle, cy - (turn * tau).cos() * middle);
@@ -355,9 +473,9 @@ impl Canvas {
             let (dx, dy) = (x - cx, y - cy);
             let along = (dx.atan2(-dy) / tau - from).rem_euclid(1.0);
             let far = if along <= sweep {
-                (dx.hypot(dy) - middle).abs()
+                (length(dx, dy) - middle).abs()
             } else {
-                (x - start.0).hypot(y - start.1).min((x - end.0).hypot(y - end.1))
+                length(x - start.0, y - start.1).min(length(x - end.0, y - end.1))
             };
             (color, 0.5 + thickness / 2.0 - far)
         });
@@ -365,10 +483,11 @@ impl Canvas {
 
     /// Busur searah jarum jam dari posisi jam 12.
     pub fn ring(&mut self, (cx, cy): (f32, f32), radius: f32, thickness: f32, fraction: f32, color: u32) {
+        let color = self.dyed(color);
         let end = fraction.clamp(0.0, 1.0) * std::f32::consts::TAU;
         self.shade(Area::circle(cx, cy, radius), |x, y| {
             let (dx, dy) = (x - cx, y - cy);
-            let distance = dx.hypot(dy);
+            let distance = length(dx, dy);
             let band = thickness / 2.0 - (distance - radius + thickness / 2.0).abs() + 0.5;
             let angle = dx.atan2(-dy).rem_euclid(std::f32::consts::TAU);
             let sweep = if fraction >= 1.0 { 1.0 } else { ((end - angle) * distance + 0.5).clamp(0.0, 1.0) };
@@ -387,7 +506,7 @@ impl Canvas {
     }
 
     fn write(&mut self, font: HFONT, text: &str, a: Area, color: u32, format: DRAW_TEXT_FORMAT) {
-        let area = a.rect();
+        let (area, color) = (a.rect(), self.dyed(color));
         let (width, height) = (area.right - area.left, area.bottom - area.top);
         let (left, right) = (area.left.max(0), area.right.min(self.width));
         let (top, bottom) = (area.top.max(self.clip.0), area.bottom.min(self.clip.1));
@@ -438,9 +557,15 @@ fn mix((top, bottom): (u32, u32), span: (f32, f32), y: f32) -> u32 {
     let t = ((y - span.0) / (span.1 - span.0)).clamp(0.0, 1.0);
     let channel = |shift: u32| {
         let (from, to) = ((top >> shift & 0xFF) as f32, (bottom >> shift & 0xFF) as f32);
-        ((from + (to - from) * t).round() as u32) << shift
+        ((from + (to - from) * t + 0.5) as u32) << shift
     };
     channel(24) | channel(16) | channel(8) | channel(0)
+}
+
+/// Seperti `hypot`, tapi jauh lebih cepat. Koordinat layar tidak akan meluap.
+#[inline]
+pub fn length(x: f32, y: f32) -> f32 {
+    (x * x + y * y).sqrt()
 }
 
 /// Cakupan piksel oleh persegi bersudut bulat.
@@ -453,7 +578,7 @@ fn distance(a: Area, radius: f32, x: f32, y: f32) -> f32 {
     let radius = radius.min(a.w / 2.0).min(a.h / 2.0);
     let dx = (x - a.x - a.w / 2.0).abs() - a.w / 2.0 + radius;
     let dy = (y - a.y - a.h / 2.0).abs() - a.h / 2.0 + radius;
-    dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius
+    length(dx.max(0.0), dy.max(0.0)) + dx.max(dy).min(0.0) - radius
 }
 
 #[cfg(test)]
