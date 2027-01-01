@@ -340,7 +340,8 @@ impl Module for Pomodoro {
         // Selama timernya diam, tidak ada yang perlu dibaca.
         if self.started.is_some() || self.away.is_some() {
             let excuse = || cfg.allow_video && desk::watching() || cfg.allow_meeting && desk::meeting();
-            let idle = if cfg.idle_check { desk::idle() } else { Duration::ZERO };
+            // Hasil tes tidak boleh tergantung pada siapa yang sedang memakai komputernya.
+            let idle = if cfg.idle_check && !cfg!(test) { desk::idle() } else { Duration::ZERO };
             let notice = self.watch(Instant::now(), idle, &excuse, cfg);
             self.tell();
             if notice.is_some() {

@@ -5,7 +5,7 @@
 
 use super::{duplicate, folder, free_place, safe_name, web};
 use std::mem::ManuallyDrop;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows::Win32::Foundation::{HGLOBAL, HWND, POINT, POINTL, S_OK};
 use windows::Win32::System::Com::*;
@@ -109,16 +109,21 @@ fn files(data: &IDataObject) -> Vec<String> {
     }
 }
 
+/// Bentuk lengkap sebuah letak. Folder yang sama bisa juga ditulis pendek, seperti `NAMAPA~1`.
+fn long_form(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.into())
+}
+
 /// File di folder sementara biasanya dihapus pemiliknya begitu dilepas, misalnya oleh pembuka zip.
 fn is_fleeting(path: &Path, temp: &Path, shelf: &Path) -> bool {
-    let same = |a: &Path| a.to_string_lossy().to_lowercase();
-    same(path).starts_with(&same(temp)) && !same(path).starts_with(&same(shelf))
+    let path = long_form(path);
+    path.starts_with(long_form(temp)) && !path.starts_with(long_form(shelf))
 }
 
 fn local(path: String, shelf: &Path) -> Found {
     let place = Path::new(&path);
     // Isi rak yang dilempar lalu ditangkap lagi tetap milik rak.
-    if place.parent() == Some(shelf) {
+    if place.parent().is_some_and(|folder| long_form(folder) == long_form(shelf)) {
         return Found::File { path: place.file_name().unwrap_or_default().to_string_lossy().into_owned(), own: true };
     }
     if is_fleeting(place, &std::env::temp_dir(), shelf) {
